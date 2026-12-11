@@ -1705,7 +1705,11 @@ void VM_Version::get_processor_features() {
 
 #ifdef COMPILER2
   if (FLAG_IS_DEFAULT(OptimizeFill)) {
-    if (MaxVectorSize < 32 || !VM_Version::supports_avx512vlbw()) {
+    // Enable OptimizeFill on AVX2+ CPUs with 256-bit vectors and fast unaligned
+    // stores (MacroAssembler::generate_fill uses a 64B/iter AVX2 vmovdqu loop
+    // when UseAVX >= 2 && UseUnalignedLoadStores, and AVX-512 masked fill when
+    // avx512vlbw + bmi2 are supported).
+    if (MaxVectorSize < 32 || UseAVX < 2 || !UseUnalignedLoadStores) {
       OptimizeFill = false;
     }
   }

@@ -1010,6 +1010,129 @@ int os::active_processor_count() {
   return logical_processors == 0 ? si.dwNumberOfProcessors : logical_processors;
 }
 
+#ifdef SYSTEM_CPU_SET_INFORMATION_PARKED
+typedef BOOL (WINAPI *GetSystemCpuSetInformationFnPtr)(
+    PSYSTEM_CPU_SET_INFORMATION Information,
+    ULONG BufferLength,
+    PULONG ReturnedLength,
+    HANDLE Process,
+    ULONG Flags);
+#endif
+
+int os::performance_core_count() {
+  int active = os::active_processor_count();
+  if (ActiveProcessorCount > 0 || active <= 1) {
+    return active;
+  }
+
+#ifdef SYSTEM_CPU_SET_INFORMATION_PARKED
+  HMODULE kernel32 = ::GetModuleHandle(TEXT("kernel32.dll"));
+  GetSystemCpuSetInformationFnPtr get_cpu_sets = (kernel32 != nullptr)
+      ? reinterpret_cast<GetSystemCpuSetInformationFnPtr>(
+            ::GetProcAddress(kernel32, "GetSystemCpuSetInformation"))
+      : nullptr;
+  if (get_cpu_sets == nullptr) {
+    return active;
+  }
+
+  ULONG needed = 0;
+  BOOL first_res = get_cpu_sets(nullptr, 0, &needed, ::GetCurrentProcess(), 0);
+  if (first_res || ::GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+      needed == 0 || static_cast<size_t>(needed) > 4 * M) {
+    return active;
+  }
+
+  char* buf = static_cast<char*>(os::malloc(needed, mtInternal));
+  if (buf == nullptr) {
+    return active;
+  }
+
+  ULONG returned = 0;
+  if (!get_cpu_sets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf),
+                    needed, &returned, ::GetCurrentProcess(), 0)) {
+    os::free(buf);
+    return active;
+  }
+
+  // If this process is restricted to a single processor group with a known
+  // affinity mask, intersect CPU sets with that affinity mask so pinning to
+  // only P-cores or only E-cores is respected.
+  bool filter_by_affinity = false;
+  USHORT proc_group = 0;
+  DWORD_PTR proc_mask = 0;
+  DWORD_PTR sys_mask = 0;
+  USHORT group_count = 0;
+  if (::GetProcessGroupAffinity(::GetCurrentProcess(), &group_count, nullptr) == 0 &&
+      ::GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+      group_count == 1) {
+    if (::GetProcessGroupAffinity(::GetCurrentProcess(), &group_count, &proc_group) != 0 &&
+        ::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) != 0 &&
+        proc_mask != 0) {
+      filter_by_affinity = true;
+    }
+  }
+
+  bool saw_any = false;
+  BYTE min_eff = 0;
+  BYTE max_eff = 0;
+  int max_eff_count = 0;
+
+  ULONG offset = 0;
+  while (offset + sizeof(DWORD) + sizeof(CPU_SET_INFORMATION_TYPE) <= returned) {
+    const SYSTEM_CPU_SET_INFORMATION* info =
+        reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf + offset);
+    if (info->Size == 0 || info->Size > returned - offset) {
+      break;
+    }
+    if (info->Type == CpuSetInformation &&
+        info->Size >= sizeof(SYSTEM_CPU_SET_INFORMATION)) {
+      bool allowed = true;
+      if (filter_by_affinity) {
+        if (info->CpuSet.Group != proc_group ||
+            info->CpuSet.LogicalProcessorIndex >= (sizeof(DWORD_PTR) * 8) ||
+            (proc_mask & (static_cast<DWORD_PTR>(1) << info->CpuSet.LogicalProcessorIndex)) == 0) {
+          allowed = false;
+        }
+      }
+      if (allowed) {
+        BYTE eff = info->CpuSet.EfficiencyClass;
+        if (!saw_any) {
+          saw_any = true;
+          min_eff = eff;
+          max_eff = eff;
+          max_eff_count = 1;
+        } else {
+          if (eff < min_eff) {
+            min_eff = eff;
+          }
+          if (eff > max_eff) {
+            max_eff = eff;
+            max_eff_count = 1;
+          } else if (eff == max_eff) {
+            max_eff_count++;
+          }
+        }
+      }
+    }
+    offset += info->Size;
+  }
+
+  os::free(buf);
+
+  if (!saw_any || min_eff == max_eff || max_eff_count <= 0) {
+    return active;
+  }
+
+  int result = MIN2(MAX2(max_eff_count, 1), active);
+  log_debug(os)("performance_core_count: hybrid CPU detected (%d P-core logical CPUs / %d active; "
+                "efficiency class max=%u min=%u)",
+                result, active, (unsigned)max_eff, (unsigned)min_eff);
+  return result;
+#else
+  return active;
+#endif
+}
+
 uint os::processor_id() {
   return (uint)GetCurrentProcessorNumber();
 }

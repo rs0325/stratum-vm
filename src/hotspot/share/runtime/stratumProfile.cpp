@@ -42,6 +42,8 @@
 
 StratumProfileConfig::Mode StratumProfileConfig::_mode = StratumProfileConfig::Off;
 bool StratumProfileConfig::_initialized = false;
+static int _detected_p_cores = 0;
+static int _detected_total_cpus = 0;
 
 const char* StratumProfileConfig::mode_name() {
   switch (_mode) {
@@ -78,6 +80,23 @@ void StratumProfileConfig::apply_pre_gc() {
 
 void StratumProfileConfig::apply_gc_ergo(Mode mode) {
   const bool server = (mode == Server);
+
+  // On hybrid CPUs (e.g., Intel 12th-15th / Core Ultra with P-cores and E-cores),
+  // scale ergonomic ParallelGCThreads from P-core logical CPUs instead of total
+  // logical CPUs so STW parallel GC barriers do not stall waiting on slow E-cores.
+  const int total_cpus = os::active_processor_count();
+  const int p_cores = os::performance_core_count();
+  _detected_total_cpus = total_cpus;
+  _detected_p_cores = p_cores;
+  if (!UseSerialGC && p_cores > 0 && p_cores < total_cpus) {
+    const uint p_u = static_cast<uint>(p_cores);
+    const uint scaled_p_workers = (p_u <= 8u) ? p_u : (8u + ((p_u - 8u) * 5u) / 8u);
+    uint target_gc_threads = MIN2(p_u, MAX2(scaled_p_workers, 1u));
+#ifndef _LP64
+    target_gc_threads = MIN2(target_gc_threads, 16u);
+#endif
+    FLAG_SET_ERGO_IF_DEFAULT(ParallelGCThreads, target_gc_threads);
+  }
 
   // Prevent mod/plugin or DirectByteBuffer System.gc() from causing STW Full GCs.
   FLAG_SET_ERGO_IF_DEFAULT(ExplicitGCInvokesConcurrent, true);
@@ -271,14 +290,27 @@ jint StratumProfileConfig::apply_post_compiler() {
     return res;
   }
 
-  log_info(stratum)("Stratum VM profile '%s' active: GC=%s MaxHeap=" SIZE_FORMAT "M "
-                    "CodeCache=" SIZE_FORMAT "M SystemMemoryBarrier=%s",
-                    mode_name(),
-                    UseZGC ? (ZGenerational ? "GenZGC" : "ZGC") :
-                    (UseG1GC ? "G1GC" : (UseShenandoahGC ? "Shenandoah" : "Other")),
-                    MaxHeapSize / M,
-                    ReservedCodeCacheSize / M,
-                    UseSystemMemoryBarrier ? "on" : "off");
+  const char* gc_name = UseZGC ? (ZGenerational ? "GenZGC" : "ZGC") :
+                        (UseG1GC ? "G1GC" : (UseShenandoahGC ? "Shenandoah" : "Other"));
+  if (_detected_p_cores > 0 && _detected_p_cores < _detected_total_cpus) {
+    log_info(stratum)("Stratum VM profile '%s' active: GC=%s MaxHeap=" SIZE_FORMAT "M "
+                      "CodeCache=" SIZE_FORMAT "M SystemMemoryBarrier=%s HybridPcores=%d/%d",
+                      mode_name(),
+                      gc_name,
+                      MaxHeapSize / M,
+                      ReservedCodeCacheSize / M,
+                      UseSystemMemoryBarrier ? "on" : "off",
+                      _detected_p_cores,
+                      _detected_total_cpus);
+  } else {
+    log_info(stratum)("Stratum VM profile '%s' active: GC=%s MaxHeap=" SIZE_FORMAT "M "
+                      "CodeCache=" SIZE_FORMAT "M SystemMemoryBarrier=%s",
+                      mode_name(),
+                      gc_name,
+                      MaxHeapSize / M,
+                      ReservedCodeCacheSize / M,
+                      UseSystemMemoryBarrier ? "on" : "off");
+  }
 
   return JNI_OK;
 }
