@@ -1,5 +1,7 @@
 # Stratum VM
 
+**English** | [日本語 (README.ja.md)](README.ja.md)
+
 **Stratum VM** is a Minecraft-specialized fork of **OpenJDK 21 LTS (`jdk-21.0.14`)** engineered for both **Minecraft clients / modpacks** (Vanilla, Fabric, NeoForge) and **dedicated servers** (Paper, Purpur, Folia, Fabric) on **Windows x64** and **Linux x64**, while preserving 100% Java 21 specification compatibility.
 
 Instead of relying on brittle 30-flag JVM startup scripts, Stratum VM combines HotSpot C2 JIT, G1 / Generational ZGC, locking, OS timer/scheduler, SIMD compression, AES-NI cryptography, NBT serialization, and NIO DirectByteBuffer improvements with a single ergonomic flag: **`-XX:StratumProfile=client`** or **`-XX:StratumProfile=server`**.
@@ -179,29 +181,3 @@ javac benchmarks/StratumBench.java benchmarks/HighLoadStressBench.java
 java -XX:StratumProfile=server -cp benchmarks StratumBench
 java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoadStressBench
 ```
-
----
-
-## クイックスタート (日本語)
-
-**Stratum VM** は、Minecraft（クライアント / 大型 MOD 環境 / Paper・Purpur・Folia サーバー）向けに最適化した OpenJDK 21 LTS フォークです。複雑な JVM 引数を大量に並べる代わりに **`-XX:StratumProfile`** の 1 フラグだけで最適化を有効化できます。
-
-### 推奨起動オプション
-
-```bash
-# Minecraft サーバー (Paper / Purpur / Folia — G1GC / 4–12 GB)
-java -Xms8G -Xmx8G -XX:+UseG1GC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
-
-# Minecraft サーバー (大規模・極低遅延 — Generational ZGC / 8+ GB)
-java -Xms12G -Xmx12G -XX:+UseZGC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
-
-# Minecraft クライアント (標準 G1GC / 4–8 GB)
-java -Xms4G -Xmx4G -XX:+UseG1GC -XX:StratumProfile=client ...
-
-# Minecraft クライアント (大型 MOD / Generational ZGC / 8+ GB)
-java -Xms6G -Xmx8G -XX:+UseZGC -XX:StratumProfile=client ...
-```
-
-- `-XX:+UseZGC` 指定時は **Generational ZGC** (`-XX:+ZGenerational`) が自動有効化されます。
-- 明示的に指定した `-XX:` / `-D` オプションは常にプロファイル設定より優先されます（コールド起動時間を最優先したい場合は `-XX:-AlwaysPreTouch` を併用してください）。
-- Windows 11 x64・Linux x64（Ubuntu 24.04）双方での高負荷 Paper 1.21.4（2G / 4G / 8G）・16 スレッド飽和ストレス・OOM 耐性テストの詳細データは **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** を参照してください。
