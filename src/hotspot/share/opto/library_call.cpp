@@ -87,8 +87,13 @@ CallGenerator* Compile::make_vm_intrinsic(ciMethod* m, bool is_virtual) {
   if (is_available) {
     assert(id <= vmIntrinsics::LAST_COMPILER_INLINE, "caller responsibility");
     assert(id != vmIntrinsics::_Object_init && id != vmIntrinsics::_invoke, "enum out of order?");
+    int predicates = vmIntrinsics::predicates_needed(id);
+    if (id == vmIntrinsics::_cipherFeedback_encryptAESCrypt ||
+        id == vmIntrinsics::_cipherFeedback_decryptAESCrypt) {
+      predicates = 1;
+    }
     return new LibraryIntrinsic(m, is_virtual,
-                                vmIntrinsics::predicates_needed(id),
+                                predicates,
                                 vmIntrinsics::does_virtual_dispatch(id),
                                 id);
   } else {
@@ -581,6 +586,10 @@ bool LibraryCallKit::try_to_inline(int predicate) {
   case vmIntrinsics::_cipherBlockChaining_decryptAESCrypt:
     return inline_cipherBlockChaining_AESCrypt(intrinsic_id());
 
+  case vmIntrinsics::_cipherFeedback_encryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_decryptAESCrypt:
+    return inline_cipherFeedback_AESCrypt(intrinsic_id());
+
   case vmIntrinsics::_electronicCodeBook_encryptAESCrypt:
   case vmIntrinsics::_electronicCodeBook_decryptAESCrypt:
     return inline_electronicCodeBook_AESCrypt(intrinsic_id());
@@ -801,6 +810,9 @@ Node* LibraryCallKit::try_to_predicate(int predicate) {
     return inline_cipherBlockChaining_AESCrypt_predicate(false);
   case vmIntrinsics::_cipherBlockChaining_decryptAESCrypt:
     return inline_cipherBlockChaining_AESCrypt_predicate(true);
+  case vmIntrinsics::_cipherFeedback_encryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_decryptAESCrypt:
+    return inline_cipherFeedback_AESCrypt_predicate();
   case vmIntrinsics::_electronicCodeBook_encryptAESCrypt:
     return inline_electronicCodeBook_AESCrypt_predicate(false);
   case vmIntrinsics::_electronicCodeBook_decryptAESCrypt:
@@ -6872,6 +6884,91 @@ bool LibraryCallKit::inline_cipherBlockChaining_AESCrypt(vmIntrinsics::ID id) {
   return true;
 }
 
+//------------------------------inline_cipherFeedback_AESCrypt-----------------------
+bool LibraryCallKit::inline_cipherFeedback_AESCrypt(vmIntrinsics::ID id) {
+  if (!UseAESIntrinsics) return false;
+
+  address stubAddr = nullptr;
+  const char *stubName = nullptr;
+
+  assert(UseAES, "need AES instruction support");
+
+  switch(id) {
+  case vmIntrinsics::_cipherFeedback_encryptAESCrypt:
+    stubAddr = StubRoutines::cipherFeedback_encryptAESCrypt();
+    stubName = "cipherFeedback_encryptAESCrypt";
+    break;
+  case vmIntrinsics::_cipherFeedback_decryptAESCrypt:
+    stubAddr = StubRoutines::cipherFeedback_decryptAESCrypt();
+    stubName = "cipherFeedback_decryptAESCrypt";
+    break;
+  default:
+    break;
+  }
+  if (stubAddr == nullptr) return false;
+
+  Node* cipherFeedback_object = argument(0);
+  Node* src                   = argument(1);
+  Node* src_offset            = argument(2);
+  Node* len                   = argument(3);
+  Node* dest                  = argument(4);
+  Node* dest_offset           = argument(5);
+
+  src = must_be_not_null(src, false);
+  dest = must_be_not_null(dest, false);
+
+  // (1) src and dest are arrays.
+  const TypeAryPtr* src_type = src->Value(&_gvn)->isa_aryptr();
+  const TypeAryPtr* dest_type = dest->Value(&_gvn)->isa_aryptr();
+  assert( src_type != nullptr &&  src_type->elem() != Type::BOTTOM &&
+         dest_type != nullptr && dest_type->elem() != Type::BOTTOM, "args are strange");
+
+  // bounds checks are performed by the Java caller before invoking implEncryptCFB8/implDecryptCFB8
+  Node* src_start  = src;
+  Node* dest_start = dest;
+  if (src_offset != nullptr || dest_offset != nullptr) {
+    assert(src_offset != nullptr && dest_offset != nullptr, "");
+    src_start  = array_element_address(src,  src_offset,  T_BYTE);
+    dest_start = array_element_address(dest, dest_offset, T_BYTE);
+  }
+
+  // The predicate has verified that embeddedCipher is an AESCrypt instance.
+  Node* embeddedCipherObj = load_field_from_object(cipherFeedback_object, "embeddedCipher", "Lcom/sun/crypto/provider/SymmetricCipher;");
+  if (embeddedCipherObj == nullptr) return false;
+
+  const TypeInstPtr* tinst = _gvn.type(cipherFeedback_object)->isa_instptr();
+  assert(tinst != nullptr, "CFB obj is null");
+  assert(tinst->is_loaded(), "CFB obj is not loaded");
+  ciKlass* klass_AESCrypt = tinst->instance_klass()->find_klass(ciSymbol::make("com/sun/crypto/provider/AESCrypt"));
+  assert(klass_AESCrypt->is_loaded(), "predicate checks that this class is loaded");
+
+  ciInstanceKlass* instklass_AESCrypt = klass_AESCrypt->as_instance_klass();
+  const TypeKlassPtr* aklass = TypeKlassPtr::make(instklass_AESCrypt);
+  const TypeOopPtr* xtype = aklass->as_instance_type()->cast_to_ptr_type(TypePtr::NotNull);
+  Node* aescrypt_object = new CheckCastPPNode(control(), embeddedCipherObj, xtype);
+  aescrypt_object = _gvn.transform(aescrypt_object);
+
+  // Get the start of the AESCrypt object's expanded key array.
+  Node* k_start = get_key_start_from_aescrypt_object(aescrypt_object);
+  if (k_start == nullptr) return false;
+
+  // Get the start address of the 16-byte feedback register array.
+  Node* objRegister = load_field_from_object(cipherFeedback_object, "register", "[B");
+  if (objRegister == nullptr) return false;
+  Node* reg_start = array_element_address(objRegister, intcon(0), T_BYTE);
+
+  // Call the stub, passing src_start, dest_start, k_start, reg_start, and len.
+  Node* cfbCrypt = make_runtime_call(RC_LEAF|RC_NO_FP,
+                                     OptoRuntime::cipherFeedback_aescrypt_Type(),
+                                     stubAddr, stubName, TypePtr::BOTTOM,
+                                     src_start, dest_start, k_start, reg_start, len);
+
+  // return processed byte count (int)
+  Node* retvalue = _gvn.transform(new ProjNode(cfbCrypt, TypeFunc::Parms));
+  set_result(retvalue);
+  return true;
+}
+
 //------------------------------inline_electronicCodeBook_AESCrypt-----------------------
 bool LibraryCallKit::inline_electronicCodeBook_AESCrypt(vmIntrinsics::ID id) {
   address stubAddr = nullptr;
@@ -7118,6 +7215,41 @@ Node* LibraryCallKit::inline_cipherBlockChaining_AESCrypt_predicate(bool decrypt
 
   record_for_igvn(region);
   return _gvn.transform(region);
+}
+
+//----------------------------inline_cipherFeedback_AESCrypt_predicate----------------------------
+// Return node representing slow path of predicate check.
+// Pseudo code:
+//    if (embeddedCipherObj instanceof AESCrypt) do_intrinsic, else do_javapath
+// Note: both CFB8 encrypt and decrypt stubs support in-place (src == dest) and overlapping buffers,
+// so no src != dest guard is required.
+Node* LibraryCallKit::inline_cipherFeedback_AESCrypt_predicate() {
+  // The receiver was checked for null already.
+  Node* objCFB = argument(0);
+
+  // Load embeddedCipher field of CipherFeedback object.
+  Node* embeddedCipherObj = load_field_from_object(objCFB, "embeddedCipher", "Lcom/sun/crypto/provider/SymmetricCipher;");
+
+  // Get AESCrypt klass for instanceof check (same classloader as CipherFeedback).
+  const TypeInstPtr* tinst = _gvn.type(objCFB)->isa_instptr();
+  assert(tinst != nullptr, "CFBobj is null");
+  assert(tinst->is_loaded(), "CFBobj is not loaded");
+
+  ciKlass* klass_AESCrypt = tinst->instance_klass()->find_klass(ciSymbol::make("com/sun/crypto/provider/AESCrypt"));
+  if (!klass_AESCrypt->is_loaded()) {
+    // If AESCrypt is not loaded yet, fall back to the Java path.
+    Node* ctrl = control();
+    set_control(top()); // no regular fast path
+    return ctrl;
+  }
+
+  ciInstanceKlass* instklass_AESCrypt = klass_AESCrypt->as_instance_klass();
+  Node* instof = gen_instanceof(embeddedCipherObj, makecon(TypeKlassPtr::make(instklass_AESCrypt)));
+  Node* cmp_instof  = _gvn.transform(new CmpINode(instof, intcon(1)));
+  Node* bool_instof = _gvn.transform(new BoolNode(cmp_instof, BoolTest::ne));
+
+  Node* instof_false = generate_guard(bool_instof, nullptr, PROB_MIN);
+  return instof_false; // even if it is null
 }
 
 //----------------------------inline_electronicCodeBook_AESCrypt_predicate----------------------------

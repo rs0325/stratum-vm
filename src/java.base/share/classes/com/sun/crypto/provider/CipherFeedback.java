@@ -27,6 +27,7 @@ package com.sun.crypto.provider;
 
 import java.security.InvalidKeyException;
 import java.security.ProviderException;
+import jdk.internal.vm.annotation.IntrinsicCandidate;
 import sun.security.util.ArrayUtil;
 
 /**
@@ -154,6 +155,14 @@ final class CipherFeedback extends FeedbackCipher {
         ArrayUtil.nullAndBoundsCheck(plain, plainOffset, plainLen);
         ArrayUtil.nullAndBoundsCheck(cipher, cipherOffset, plainLen);
 
+        if (plainLen == 0) {
+            return 0;
+        }
+        if (numBytes == 1 && blockSize == 16) {
+            return implEncryptCFB8(plain, plainOffset, plainLen,
+                                   cipher, cipherOffset);
+        }
+
         int nShift = blockSize - numBytes;
         int loopCount = plainLen / numBytes;
 
@@ -168,6 +177,20 @@ final class CipherFeedback extends FeedbackCipher {
                 register[nShift + i] = cipher[i + cipherOffset] =
                         (byte)(k[i] ^ plain[i + plainOffset]);
             }
+        }
+        return plainLen;
+    }
+
+    @IntrinsicCandidate
+    private int implEncryptCFB8(byte[] plain, int plainOffset, int plainLen,
+                                byte[] cipher, int cipherOffset) {
+        int endIndex = plainOffset + plainLen;
+        for (; plainOffset < endIndex; plainOffset++, cipherOffset++) {
+            embeddedCipher.encryptBlock(register, 0, k, 0);
+            System.arraycopy(register, 1, register, 0, 15);
+            byte c = (byte)(k[0] ^ plain[plainOffset]);
+            register[15] = c;
+            cipher[cipherOffset] = c;
         }
         return plainLen;
     }
@@ -231,6 +254,14 @@ final class CipherFeedback extends FeedbackCipher {
         ArrayUtil.nullAndBoundsCheck(cipher, cipherOffset, cipherLen);
         ArrayUtil.nullAndBoundsCheck(plain, plainOffset, cipherLen);
 
+        if (cipherLen == 0) {
+            return 0;
+        }
+        if (numBytes == 1 && blockSize == 16) {
+            return implDecryptCFB8(cipher, cipherOffset, cipherLen,
+                                   plain, plainOffset);
+        }
+
         int nShift = blockSize - numBytes;
         int loopCount = cipherLen / numBytes;
 
@@ -246,6 +277,20 @@ final class CipherFeedback extends FeedbackCipher {
                 plain[i + plainOffset]
                     = (byte)(cipher[i + cipherOffset] ^ k[i]);
             }
+        }
+        return cipherLen;
+    }
+
+    @IntrinsicCandidate
+    private int implDecryptCFB8(byte[] cipher, int cipherOffset, int cipherLen,
+                                byte[] plain, int plainOffset) {
+        int endIndex = cipherOffset + cipherLen;
+        for (; cipherOffset < endIndex; cipherOffset++, plainOffset++) {
+            embeddedCipher.encryptBlock(register, 0, k, 0);
+            System.arraycopy(register, 1, register, 0, 15);
+            byte c = cipher[cipherOffset];
+            register[15] = c;
+            plain[plainOffset] = (byte)(c ^ k[0]);
         }
         return cipherLen;
     }

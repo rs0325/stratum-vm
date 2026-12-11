@@ -314,6 +314,10 @@ class StubGenerator: public StubCodeGenerator {
   // to hide instruction latency
   address generate_cipherBlockChaining_decryptAESCrypt_Parallel();
 
+  // AES/CFB8 (1-byte feedback) encrypt and 8-way pipelined decrypt stubs
+  address generate_cipherFeedback_encryptAESCrypt();
+  address generate_cipherFeedback_decryptAESCrypt();
+
   address generate_electronicCodeBook_encryptAESCrypt();
 
   void aesecb_encrypt(Register source_addr, Register dest_addr, Register key, Register len);

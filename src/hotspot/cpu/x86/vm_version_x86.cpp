@@ -3270,6 +3270,16 @@ bool VM_Version::is_intrinsic_supported(vmIntrinsicID id) {
       return false;
     }
     break;
+  case vmIntrinsics::_cipherFeedback_encryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_decryptAESCrypt:
+#ifdef _LP64
+    if (!UseAESIntrinsics || !supports_sse4_1()) {
+      return false;
+    }
+    break;
+#else
+    return false;
+#endif
   default:
     break;
   }

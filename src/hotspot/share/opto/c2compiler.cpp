@@ -800,6 +800,15 @@ bool C2Compiler::is_intrinsic_supported(const methodHandle& method) {
 #endif
     break;
 
+  case vmIntrinsics::_cipherFeedback_encryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_decryptAESCrypt:
+#ifdef AMD64
+    if (!UseAESIntrinsics) return false;
+    break;
+#else
+    return false;
+#endif
+
   default:
     return false;
   }
