@@ -1305,7 +1305,7 @@ const int ObjectAlignmentInBytes = 8;
           "Delay in milliseconds for option SafepointTimeout")              \
           range(0, max_intx LP64_ONLY(/MICROUNITS))                         \
                                                                             \
-  product(bool, UseSystemMemoryBarrier, false,                              \
+  product(bool, UseSystemMemoryBarrier, true,                               \
           "Try to enable system memory barrier if supported by OS")         \
                                                                             \
   product(intx, NmethodSweepActivity, 4,                                    \
@@ -2013,6 +2013,11 @@ const int ObjectAlignmentInBytes = 8;
                                                                             \
   product(bool, StressSecondarySupers, false, DIAGNOSTIC,                   \
           "Use a terrible hash function in order to generate many collisions.") \
+                                                                            \
+  product(ccstr, StratumProfile, "off",                                     \
+          "Stratum VM workload optimization profile: "                      \
+          "'off' (default), 'client' (Minecraft Client), "                  \
+          "or 'server' (Minecraft Server)")                                 \
                                                                             \
 
 // end of RUNTIME_FLAGS

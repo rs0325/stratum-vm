@@ -3946,7 +3946,7 @@ bool os::Linux::setup_large_page_type(size_t page_size) {
   }
 
   if (UseTransparentHugePages) {
-    bool warn_on_failure = !FLAG_IS_DEFAULT(UseTransparentHugePages);
+    bool warn_on_failure = FLAG_IS_CMDLINE(UseTransparentHugePages);
     if (transparent_huge_pages_sanity_check(warn_on_failure, page_size)) {
       UseHugeTLBFS = false;
       UseSHM = false;
@@ -4035,7 +4035,7 @@ void os::large_page_init() {
 
   // 2) check if the OS supports THPs resp. static hugepages.
   if (UseTransparentHugePages && !HugePages::supports_thp()) {
-    if (!FLAG_IS_DEFAULT(UseTransparentHugePages)) {
+    if (FLAG_IS_CMDLINE(UseTransparentHugePages)) {
       log_warning(pagesize)("UseTransparentHugePages disabled, transparent huge pages are not supported by the operating system.");
     }
     UseLargePages = UseTransparentHugePages = UseHugeTLBFS = UseSHM = false;

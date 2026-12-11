@@ -54,6 +54,7 @@
 #include "runtime/os.hpp"
 #include "runtime/safepoint.hpp"
 #include "runtime/safepointMechanism.hpp"
+#include "runtime/stratumProfile.hpp"
 #include "runtime/synchronizer.hpp"
 #include "runtime/vm_version.hpp"
 #include "services/management.hpp"
@@ -3971,6 +3972,9 @@ jint Arguments::apply_ergo() {
   // Set heap size based on available physical memory
   set_heap_size();
 
+  // Apply Stratum VM workload ergonomics (before GC and compiler defaults)
+  StratumProfileConfig::apply_pre_gc();
+
   GCConfig::arguments()->initialize();
 
   set_shared_spaces_flags_and_archive_paths();
@@ -3988,6 +3992,12 @@ jint Arguments::apply_ergo() {
 
   // Set bytecode rewriting flags
   set_bytecode_flags();
+
+  // Apply Stratum VM post-compiler properties and logging (before AutoBoxCacheMax export)
+  jint stratum_code = StratumProfileConfig::apply_post_compiler();
+  if (stratum_code != JNI_OK) {
+    return stratum_code;
+  }
 
   // Set flags if aggressive optimization flags are enabled
   jint code = set_aggressive_opts_flags();

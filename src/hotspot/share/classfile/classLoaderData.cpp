@@ -76,6 +76,7 @@
 #include "runtime/handles.inline.hpp"
 #include "runtime/mutex.hpp"
 #include "runtime/safepoint.hpp"
+#include "runtime/stratumProfile.hpp"
 #include "utilities/growableArray.hpp"
 #include "utilities/macros.hpp"
 #include "utilities/ostream.hpp"
@@ -652,7 +653,7 @@ Dictionary* ClassLoaderData::create_dictionary() {
   } else if (is_system_class_loader_data()) {
     size = _boot_loader_dictionary_size;
   } else {
-    size = _default_loader_dictionary_size;
+    size = StratumProfileConfig::is_active() ? 2048 : _default_loader_dictionary_size;
   }
   return new Dictionary(this, size);
 }

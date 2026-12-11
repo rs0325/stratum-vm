@@ -147,6 +147,7 @@ class Arguments : AllStatic {
   friend class CodeCacheExtensions;
   friend class ArgumentsTest;
   friend class LargeOptionsTest;
+  friend class StratumProfileConfig;
  public:
   // Operation modi
   enum Mode {
