@@ -2477,6 +2477,15 @@ public final class System {
             public int countPositives(byte[] bytes, int offset, int length) {
                 return StringCoding.countPositives(bytes, offset, length);
             }
+            public String newStringLatin1(byte[] bytes, int offset, int length) {
+                return String.newStringLatin1(bytes, offset, length);
+            }
+            public String newStringLatin1NoCopy(byte[] bytes) {
+                return String.newStringLatin1NoCopy(bytes);
+            }
+            public byte[] getLatin1BytesOrNull(String s) {
+                return s.getLatin1BytesOrNull();
+            }
             public String newStringNoRepl(byte[] bytes, Charset cs) throws CharacterCodingException  {
                 return String.newStringNoRepl(bytes, cs);
             }

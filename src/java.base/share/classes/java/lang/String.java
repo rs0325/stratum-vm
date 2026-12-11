@@ -4807,6 +4807,33 @@ public final class String
         return value;
     }
 
+    byte[] getLatin1BytesOrNull() {
+        return isLatin1() ? value : null;
+    }
+
+    static String newStringLatin1(byte[] bytes, int offset, int length) {
+        checkBoundsOffCount(offset, length, bytes.length);
+        if (length == 0) {
+            return "";
+        }
+        if (COMPACT_STRINGS) {
+            byte[] copy = new byte[length];
+            System.arraycopy(bytes, offset, copy, 0, length);
+            return new String(copy, LATIN1);
+        }
+        return new String(StringLatin1.inflate(bytes, offset, length), UTF16);
+    }
+
+    static String newStringLatin1NoCopy(byte[] bytes) {
+        if (bytes.length == 0) {
+            return "";
+        }
+        if (COMPACT_STRINGS) {
+            return new String(bytes, LATIN1);
+        }
+        return new String(StringLatin1.inflate(bytes, 0, bytes.length), UTF16);
+    }
+
     boolean isLatin1() {
         return COMPACT_STRINGS && coder == LATIN1;
     }

@@ -25,7 +25,10 @@
 
 package java.io;
 
+import jdk.internal.access.JavaLangAccess;
+import jdk.internal.access.SharedSecrets;
 import jdk.internal.util.ByteArray;
+import jdk.internal.util.ByteArrayLittleEndian;
 
 /**
  * A data output stream lets an application write primitive Java data
@@ -41,6 +44,8 @@ import jdk.internal.util.ByteArray;
  * @since   1.0
  */
 public class DataOutputStream extends FilterOutputStream implements DataOutput {
+    private static final JavaLangAccess JLA = SharedSecrets.getJavaLangAccess();
+
     /**
      * The number of bytes written to the data output stream so far.
      * If this counter overflows, it will be wrapped to Integer.MAX_VALUE.
@@ -351,6 +356,112 @@ public class DataOutputStream extends FilterOutputStream implements DataOutput {
      */
     static int writeUTF(String str, DataOutput out) throws IOException {
         final int strlen = str.length();
+        if (strlen <= 65535) {
+            final byte[] val = JLA.getLatin1BytesOrNull(str);
+            if (val != null) {
+                if (isModifiedUTF8Ascii(str, val)) {
+                    final byte[] bytearr = getByteArr(out, strlen);
+                    ByteArray.setUnsignedShort(bytearr, 0, strlen);
+                    if (strlen > 0) {
+                        System.arraycopy(val, 0, bytearr, 2, strlen);
+                    }
+                    out.write(bytearr, 0, strlen + 2);
+                    return strlen + 2;
+                }
+                return writeUTFLatin1Slow(str, val, out);
+            }
+        }
+        return writeUTFSlow(str, out);
+    }
+
+    /**
+     * Returns true iff every byte in the Latin1 string backing array is in
+     * 0x01..0x7F (i.e. single-byte Modified UTF-8 with no NUL and no high bit).
+     */
+    private static boolean isModifiedUTF8Ascii(String str, byte[] val) {
+        final int len = val.length;
+        if (len >= 64) {
+            return JLA.countPositives(val, 0, len) == len
+                && str.indexOf(0) < 0;
+        }
+        int i = 0;
+        if (len >= 8) {
+            for (; i <= len - 8; i += 8) {
+                long w = ByteArrayLittleEndian.getLong(val, i);
+                if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) {
+                    return false;
+                }
+            }
+            if (i < len) {
+                long w = ByteArrayLittleEndian.getLong(val, len - 8);
+                if (((w | (w - 0x0101010101010101L)) & 0x8080808080808080L) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (len >= 4) {
+            int w0 = ByteArrayLittleEndian.getInt(val, 0);
+            if (((w0 | (w0 - 0x01010101)) & 0x80808080) != 0) {
+                return false;
+            }
+            if (len > 4) {
+                int w1 = ByteArrayLittleEndian.getInt(val, len - 4);
+                if (((w1 | (w1 - 0x01010101)) & 0x80808080) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (; i < len; i++) {
+            if (val[i] <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] getByteArr(DataOutput out, int utflen) {
+        if (out instanceof DataOutputStream dos) {
+            if (dos.bytearr == null || (dos.bytearr.length < (utflen + 2))) {
+                dos.bytearr = new byte[(utflen * 2) + 2];
+            }
+            return dos.bytearr;
+        }
+        return new byte[utflen + 2];
+    }
+
+    private static int writeUTFLatin1Slow(String str, byte[] val, DataOutput out)
+            throws IOException {
+        final int strlen = val.length;
+        int utflen = strlen;
+        for (int i = 0; i < strlen; i++) {
+            if (val[i] <= 0) {
+                utflen++;
+            }
+        }
+        if (utflen > 65535) {
+            throw new UTFDataFormatException(tooLongMsg(str, utflen));
+        }
+
+        final byte[] bytearr = getByteArr(out, utflen);
+        ByteArray.setUnsignedShort(bytearr, 0, utflen);
+        int count = 2;
+        for (int i = 0; i < strlen; i++) {
+            byte b = val[i];
+            if (b > 0) {
+                bytearr[count++] = b;
+            } else {
+                bytearr[count++] = (byte) (0xC0 | ((b & 0xFF) >> 6));
+                bytearr[count++] = (byte) (0x80 | (b & 0x3F));
+            }
+        }
+        out.write(bytearr, 0, utflen + 2);
+        return utflen + 2;
+    }
+
+    private static int writeUTFSlow(String str, DataOutput out) throws IOException {
+        final int strlen = str.length();
         int utflen = strlen; // optimized for ASCII
 
         for (int i = 0; i < strlen; i++) {
@@ -362,14 +473,7 @@ public class DataOutputStream extends FilterOutputStream implements DataOutput {
         if (utflen > 65535 || /* overflow */ utflen < strlen)
             throw new UTFDataFormatException(tooLongMsg(str, utflen));
 
-        final byte[] bytearr;
-        if (out instanceof DataOutputStream dos) {
-            if (dos.bytearr == null || (dos.bytearr.length < (utflen + 2)))
-                dos.bytearr = new byte[(utflen*2) + 2];
-            bytearr = dos.bytearr;
-        } else {
-            bytearr = new byte[utflen + 2];
-        }
+        final byte[] bytearr = getByteArr(out, utflen);
 
         int count = 0;
         ByteArray.setUnsignedShort(bytearr, count, utflen);

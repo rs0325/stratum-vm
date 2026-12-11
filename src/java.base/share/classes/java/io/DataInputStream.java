@@ -25,6 +25,8 @@
 
 package java.io;
 
+import jdk.internal.access.JavaLangAccess;
+import jdk.internal.access.SharedSecrets;
 import jdk.internal.util.ByteArray;
 
 import java.util.Objects;
@@ -45,6 +47,8 @@ import java.util.Objects;
  * @since   1.0
  */
 public class DataInputStream extends FilterInputStream implements DataInput {
+
+    private static final JavaLangAccess JLA = SharedSecrets.getJavaLangAccess();
 
     private static final byte[] EMPTY_BYTE_ARRAY = new byte[0];
     private static final char[] EMPTY_CHAR_ARRAY = new char[0];
@@ -573,32 +577,53 @@ loop:   while (true) {
      */
     public static final String readUTF(DataInput in) throws IOException {
         int utflen = in.readUnsignedShort();
-        byte[] bytearr = null;
-        char[] chararr = null;
+        if (utflen == 0) {
+            return "";
+        }
         if (in instanceof DataInputStream dis) {
             if (dis.bytearr.length < utflen) {
-                dis.bytearr = new byte[utflen*2];
-                dis.chararr = new char[utflen*2];
+                dis.bytearr = new byte[utflen * 2];
+            }
+            byte[] bytearr = dis.bytearr;
+            dis.readFully(bytearr, 0, utflen);
+            int asciiCount = JLA.countPositives(bytearr, 0, utflen);
+            if (asciiCount == utflen) {
+                return JLA.newStringLatin1(bytearr, 0, utflen);
+            }
+            return readUTFSlow(dis, bytearr, utflen, asciiCount);
+        } else {
+            byte[] bytearr = new byte[utflen];
+            in.readFully(bytearr, 0, utflen);
+            int asciiCount = JLA.countPositives(bytearr, 0, utflen);
+            if (asciiCount == utflen) {
+                if (in.getClass() == RandomAccessFile.class) {
+                    return JLA.newStringLatin1NoCopy(bytearr);
+                }
+                return JLA.newStringLatin1(bytearr, 0, utflen);
+            }
+            return readUTFSlow(null, bytearr, utflen, asciiCount);
+        }
+    }
+
+    private static String readUTFSlow(DataInputStream dis, byte[] bytearr,
+                                      int utflen, int asciiCount) throws IOException {
+        char[] chararr;
+        if (dis != null) {
+            if (dis.chararr.length < utflen) {
+                dis.chararr = new char[utflen * 2];
             }
             chararr = dis.chararr;
-            bytearr = dis.bytearr;
         } else {
-            bytearr = new byte[utflen];
             chararr = new char[utflen];
         }
 
-        int c, char2, char3;
-        int count = 0;
-        int chararr_count=0;
-
-        in.readFully(bytearr, 0, utflen);
-
-        while (count < utflen) {
-            c = (int) bytearr[count] & 0xff;
-            if (c > 127) break;
-            count++;
-            chararr[chararr_count++]=(char)c;
+        if (asciiCount > 0) {
+            JLA.inflateBytesToChars(bytearr, 0, chararr, 0, asciiCount);
         }
+
+        int c, char2, char3;
+        int count = asciiCount;
+        int chararr_count = asciiCount;
 
         while (count < utflen) {
             c = (int) bytearr[count] & 0xff;

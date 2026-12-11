@@ -309,6 +309,40 @@ public interface JavaLangAccess {
     int countPositives(byte[] ba, int off, int len);
 
     /**
+     * Constructs a new {@code String} by copying the specified subarray of
+     * ISO-8859-1 / Latin1 bytes.
+     *
+     * @param bytes the byte array source
+     * @param off the index of the first byte to copy
+     * @param len the number of bytes to copy
+     * @return the newly created string
+     */
+    String newStringLatin1(byte[] bytes, int off, int len);
+
+    /**
+     * Constructs a new {@code String} from the given ISO-8859-1 / Latin1 bytes
+     * without copying when compact strings are enabled.
+     *
+     * The caller MUST relinquish ownership of {@code bytes} and guarantee that
+     * the array has not escaped to untrusted code and will never be mutated.
+     *
+     * @param bytes the byte array source
+     * @return the newly created string
+     */
+    String newStringLatin1NoCopy(byte[] bytes);
+
+    /**
+     * Returns the internal Latin1 byte array of the given string if it is
+     * Latin1-encoded, or {@code null} otherwise.
+     *
+     * The caller MUST NOT mutate the returned array or expose it to untrusted code.
+     *
+     * @param s the string
+     * @return the internal Latin1 byte array, or {@code null}
+     */
+    byte[] getLatin1BytesOrNull(String s);
+
+    /**
      * Constructs a new {@code String} by decoding the specified subarray of
      * bytes using the specified {@linkplain java.nio.charset.Charset charset}.
      *
