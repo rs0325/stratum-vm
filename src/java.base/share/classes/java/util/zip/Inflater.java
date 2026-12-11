@@ -728,6 +728,23 @@ public class Inflater {
         return pendingOutput;
     }
 
+    /**
+     * One-shot raw DEFLATE decompression (nowrap = true) for ZipFile fast path.
+     * Decompresses {@code src[srcOff .. srcOff + srcLen)} into
+     * {@code dst[dstOff .. dstOff + dstLen)} using libdeflate when available,
+     * returning the actual uncompressed byte count on success or {@code -1} to
+     * signal fallback to streaming {@link Inflater} decompression.
+     */
+    static int inflateRawOneShot(byte[] src, int srcOff, int srcLen,
+                                 byte[] dst, int dstOff, int dstLen) {
+        if (srcLen <= 0 || dstLen <= 0) {
+            return -1;
+        }
+        Preconditions.checkFromIndexSize(srcOff, srcLen, src.length, Preconditions.AIOOBE_FORMATTER);
+        Preconditions.checkFromIndexSize(dstOff, dstLen, dst.length, Preconditions.AIOOBE_FORMATTER);
+        return inflateRawOneShot0(src, srcOff, srcLen, dst, dstOff, dstLen);
+    }
+
     private static native void initIDs();
     private static native long init(boolean nowrap);
     private static native void setDictionary(long addr, byte[] b, int off,
@@ -745,6 +762,9 @@ public class Inflater {
     private native long inflateBufferBuffer(long addr,
         long inputAddress, int inputLen,
         long outputAddress, int outputLen) throws DataFormatException;
+    private static native int inflateRawOneShot0(
+        byte[] src, int srcOff, int srcLen,
+        byte[] dst, int dstOff, int dstLen);
     private static native int getAdler(long addr);
     private static native void reset(long addr);
     private static native void end(long addr);

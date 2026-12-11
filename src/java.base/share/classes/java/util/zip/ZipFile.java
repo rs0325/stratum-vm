@@ -30,6 +30,7 @@ import java.io.InputStream;
 import java.io.IOException;
 import java.io.EOFException;
 import java.io.File;
+import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.lang.ref.Cleaner.Cleanable;
@@ -107,6 +108,10 @@ public class ZipFile implements ZipConstants, Closeable {
 
     private static final int STORED = ZipEntry.STORED;
     private static final int DEFLATED = ZipEntry.DEFLATED;
+
+    // Stratum VM: thresholds for one-shot libdeflate ZipFile entry extraction
+    private static final int FAST_INFLATE_MAX_SIZE = 256 * 1024;
+    private static final int FAST_INFLATE_MAX_HEADER_GUESS = 4096;
 
     /**
      * Mode flag to open a zip file for reading.
@@ -368,11 +373,16 @@ public class ZipFile implements ZipConstants, Closeable {
     public InputStream getInputStream(ZipEntry entry) throws IOException {
         Objects.requireNonNull(entry, "entry");
         int pos;
-        ZipFileInputStream in;
-        Source zsrc = res.zsrc;
-        Set<InputStream> istreams = res.istreams;
+        Source zsrc;
+        int csize = 0;
+        int usize = 0;
+        int cenNam = 0;
+        int cenExt = 0;
+        long locOff = -1;
+
         synchronized (this) {
             ensureOpen();
+            zsrc = res.zsrc;
             if (Objects.equals(lastEntryName, entry.name)) {
                 pos = lastEntryPos;
             } else {
@@ -381,31 +391,294 @@ public class ZipFile implements ZipConstants, Closeable {
             if (pos == -1) {
                 return null;
             }
-            in = new ZipFileInputStream(zsrc.cen, pos);
-            switch (CENHOW(zsrc.cen, pos)) {
+            byte[] cen = zsrc.cen;
+            switch (CENHOW(cen, pos)) {
                 case STORED:
+                    ZipFileInputStream in = new ZipFileInputStream(cen, pos);
+                    Set<InputStream> istreams = res.istreams;
                     synchronized (istreams) {
                         istreams.add(in);
                     }
                     return in;
                 case DEFLATED:
-                    // Inflater likes a bit of slack
-                    // MORE: Compute good size for inflater stream:
-                    long size = CENLEN(zsrc.cen, pos) + 2;
-                    if (size > 65536) {
-                        size = 8192;
+                    long rawCsize = CENSIZ(cen, pos);
+                    long rawUsize = CENLEN(cen, pos);
+                    long rawOff = CENOFF(cen, pos);
+                    if (rawCsize > 0 && rawCsize <= FAST_INFLATE_MAX_SIZE &&
+                        rawUsize > 0 && rawUsize <= FAST_INFLATE_MAX_SIZE &&
+                        rawOff >= 0 && rawOff != ZIP64_MAGICVAL) {
+                        long candidateLocOff = rawOff + zsrc.locpos;
+                        if (candidateLocOff >= 0) {
+                            csize = (int) rawCsize;
+                            usize = (int) rawUsize;
+                            cenNam = CENNAM(cen, pos);
+                            cenExt = CENEXT(cen, pos);
+                            locOff = candidateLocOff;
+                            break;
+                        }
                     }
-                    if (size <= 0) {
-                        size = 4096;
-                    }
-                    InputStream is = new ZipFileInflaterInputStream(in, res, (int) size);
-                    synchronized (istreams) {
-                        istreams.add(is);
-                    }
-                    return is;
+                    return createDeflatedInputStreamLocked(cen, pos);
                 default:
                     throw new ZipException("invalid compression method");
             }
+        }
+
+        // Perform I/O and one-shot libdeflate decompression outside synchronized (this)
+        // so concurrent threads reading from the same ZipFile do not serialize here.
+        byte[] inflated = tryInflateOneShot(zsrc, locOff, csize, usize, cenNam, cenExt);
+        if (inflated != null) {
+            return new ZipFileInflatedInputStream(inflated);
+        }
+
+        // Fall back to standard streaming ZipFileInflaterInputStream (preserves exact
+        // exception types/timing for corrupt data, bad LOC, lying CEN sizes, or close).
+        synchronized (this) {
+            ensureOpen();
+            return createDeflatedInputStreamLocked(res.zsrc.cen, pos);
+        }
+    }
+
+    private InputStream createDeflatedInputStreamLocked(byte[] cen, int pos) {
+        assert Thread.holdsLock(this);
+        ZipFileInputStream in = new ZipFileInputStream(cen, pos);
+        // Inflater likes a bit of slack
+        // MORE: Compute good size for inflater stream:
+        long size = CENLEN(cen, pos) + 2;
+        if (size > 65536) {
+            size = 8192;
+        }
+        if (size <= 0) {
+            size = 4096;
+        }
+        InputStream is = new ZipFileInflaterInputStream(in, res, (int) size);
+        Set<InputStream> istreams = res.istreams;
+        synchronized (istreams) {
+            istreams.add(is);
+        }
+        return is;
+    }
+
+    private static byte[] tryInflateOneShot(Source zsrc, long locOff,
+                                            int csize, int usize,
+                                            int cenNam, int cenExt) {
+        try {
+            byte[] srcBuf;
+            int srcOff;
+            int headerGuess = LOCHDR + cenNam + cenExt;
+            if (headerGuess > 0 && headerGuess <= FAST_INFLATE_MAX_HEADER_GUESS) {
+                // Speculative single read: LOC header + filename + extra + compressed payload
+                int totalLen = headerGuess + csize;
+                srcBuf = new byte[totalLen];
+                int nread = zsrc.readUpToAt(srcBuf, 0, totalLen, locOff);
+                if (nread < LOCHDR || LOCSIG(srcBuf) != LOCSIG) {
+                    return null;
+                }
+                int locDataRel = LOCHDR + LOCNAM(srcBuf) + LOCEXT(srcBuf);
+                if (locDataRel + csize <= nread) {
+                    srcOff = locDataRel;
+                } else if (locDataRel > headerGuess) {
+                    // LOC extra/name larger than CEN guess; read payload directly into srcBuf
+                    long dataPos = locOff + locDataRel;
+                    if (dataPos < 0) {
+                        return null;
+                    }
+                    int payloadRead = zsrc.readUpToAt(srcBuf, 0, csize, dataPos);
+                    if (payloadRead != csize) {
+                        return null;
+                    }
+                    srcOff = 0;
+                } else {
+                    return null;
+                }
+            } else {
+                byte[] loc = new byte[LOCHDR];
+                int nloc = zsrc.readUpToAt(loc, 0, LOCHDR, locOff);
+                if (nloc != LOCHDR || LOCSIG(loc) != LOCSIG) {
+                    return null;
+                }
+                long dataPos = locOff + LOCHDR + LOCNAM(loc) + LOCEXT(loc);
+                if (dataPos < 0) {
+                    return null;
+                }
+                srcBuf = new byte[csize];
+                int payloadRead = zsrc.readUpToAt(srcBuf, 0, csize, dataPos);
+                if (payloadRead != csize) {
+                    return null;
+                }
+                srcOff = 0;
+            }
+
+            byte[] out = new byte[usize];
+            int inflated = Inflater.inflateRawOneShot(srcBuf, srcOff, csize, out, 0, usize);
+            if (inflated == usize) {
+                return out;
+            }
+            return null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Lightweight InputStream over an entry already inflated in one shot by libdeflate.
+     * Avoids Inflater acquisition, Cleaner registration, and istreams synchronization
+     * while preserving ZipFileInflaterInputStream close, skip, and available semantics.
+     */
+    private final class ZipFileInflatedInputStream extends InputStream {
+        private static final int MAX_TRANSFER_SIZE = 128 * 1024;
+
+        private byte[] buf;
+        private int pos;
+        private volatile boolean closed;
+
+        ZipFileInflatedInputStream(byte[] buf) {
+            this.buf = buf;
+        }
+
+        private byte[] ensureOpen() throws IOException {
+            byte[] data = this.buf;
+            if (closed || closeRequested || data == null) {
+                throw new IOException("Stream closed");
+            }
+            return data;
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] data = ensureOpen();
+            int p = pos;
+            if (p >= data.length) {
+                return -1;
+            }
+            pos = p + 1;
+            return data[p] & 0xff;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            byte[] data = ensureOpen();
+            Objects.requireNonNull(b);
+            Objects.checkFromIndexSize(off, len, b.length);
+            if (len == 0) {
+                return 0;
+            }
+            int p = pos;
+            int avail = data.length - p;
+            if (avail <= 0) {
+                return -1;
+            }
+            int n = Math.min(len, avail);
+            System.arraycopy(data, p, b, off, n);
+            pos = p + n;
+            return n;
+        }
+
+        @Override
+        public byte[] readAllBytes() throws IOException {
+            byte[] data = ensureOpen();
+            int p = pos;
+            int len = data.length;
+            pos = len;
+            if (p == 0) {
+                return data;
+            }
+            if (p >= len) {
+                return new byte[0];
+            }
+            return Arrays.copyOfRange(data, p, len);
+        }
+
+        @Override
+        public byte[] readNBytes(int len) throws IOException {
+            if (len < 0) {
+                throw new IllegalArgumentException("len < 0");
+            }
+            byte[] data = ensureOpen();
+            if (len == 0) {
+                return new byte[0];
+            }
+            int p = pos;
+            int avail = data.length - p;
+            if (avail <= 0) {
+                return new byte[0];
+            }
+            if (p == 0 && len >= avail) {
+                pos = data.length;
+                return data;
+            }
+            int n = Math.min(len, avail);
+            pos = p + n;
+            return Arrays.copyOfRange(data, p, p + n);
+        }
+
+        @Override
+        public int readNBytes(byte[] b, int off, int len) throws IOException {
+            Objects.checkFromIndexSize(off, len, b.length);
+            if (len == 0) {
+                return 0;
+            }
+            byte[] data = ensureOpen();
+            int p = pos;
+            int avail = data.length - p;
+            if (avail <= 0) {
+                return 0;
+            }
+            int n = Math.min(len, avail);
+            System.arraycopy(data, p, b, off, n);
+            pos = p + n;
+            return n;
+        }
+
+        @Override
+        public long transferTo(OutputStream out) throws IOException {
+            Objects.requireNonNull(out, "out");
+            byte[] data = ensureOpen();
+            int p = pos;
+            int avail = data.length - p;
+            if (avail <= 0) {
+                return 0L;
+            }
+            int written = 0;
+            while (written < avail) {
+                int n = Math.min(avail - written, MAX_TRANSFER_SIZE);
+                out.write(data, p, n);
+                p += n;
+                pos = p;
+                written += n;
+            }
+            return written;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            if (n < 0) {
+                throw new IllegalArgumentException("negative skip length");
+            }
+            byte[] data = ensureOpen();
+            int p = pos;
+            int avail = data.length - p;
+            if (avail <= 0 || n == 0) {
+                return 0L;
+            }
+            int skipped = (n < avail) ? (int) n : avail;
+            pos = p + skipped;
+            return skipped;
+        }
+
+        @Override
+        public int available() throws IOException {
+            byte[] data = this.buf;
+            if (closed || closeRequested || data == null) {
+                return 0;
+            }
+            int avail = data.length - pos;
+            return Math.max(avail, 0);
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            buf = null;
         }
     }
 
@@ -1170,7 +1443,7 @@ public class ZipFile implements ZipConstants, Closeable {
 
         private int refs = 1;
 
-        private RandomAccessFile zfile;      // zfile of the underlying zip file
+        private volatile RandomAccessFile zfile; // zfile of the underlying zip file
         private byte[] cen;                  // CEN & ENDHDR
         private long locpos;                 // position of first LOC header (usually 0)
         private byte[] comment;              // zip file comment
@@ -1505,8 +1778,13 @@ public class ZipFile implements ZipConstants, Closeable {
         }
 
         private void close() throws IOException {
-            zfile.close();
-            zfile = null;
+            RandomAccessFile zf = this.zfile;
+            if (zf != null) {
+                synchronized (zf) {
+                    this.zfile = null;
+                    zf.close();
+                }
+            }
             cen = null;
             entries = null;
             table = null;
@@ -1517,6 +1795,29 @@ public class ZipFile implements ZipConstants, Closeable {
         }
 
         private static final int BUF_SIZE = 8192;
+        private final int readUpToAt(byte[] buf, int off, int len, long pos)
+            throws IOException
+        {
+            RandomAccessFile zf = this.zfile;
+            if (zf == null) {
+                return -1;
+            }
+            synchronized (zf) {
+                if (this.zfile == null) {
+                    return -1;
+                }
+                zf.seek(pos);
+                int total = 0;
+                while (total < len) {
+                    int n = zf.read(buf, off + total, Math.min(BUF_SIZE, len - total));
+                    if (n < 0) {
+                        break;
+                    }
+                    total += n;
+                }
+                return total;
+            }
+        }
         private final int readFullyAt(byte[] buf, int off, int len, long pos)
             throws IOException
         {
