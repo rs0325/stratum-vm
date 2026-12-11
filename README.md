@@ -1,19 +1,207 @@
-# Welcome to OpenJDK 21 Updates!
+# Stratum VM
 
-The JDK 21 Updates project uses two GitHub repositories.
-Updates are continuously developed in the repository [jdk21u-dev](https://github.com/openjdk/jdk21u-dev). This is the repository usually targeted by contributors.
-The [jdk21u](https://github.com/openjdk/jdk21u) repository is used for rampdown of the update releases of jdk21u and only accepts critical changes that must make the next release during rampdown. (You probably do not want to target jdk21u).
+**Stratum VM** is a Minecraft-specialized fork of **OpenJDK 21 LTS (`jdk-21.0.14`)** engineered for both **Minecraft clients / modpacks** (Vanilla, Fabric, NeoForge) and **dedicated servers** (Paper, Purpur, Folia, Fabric) on **Windows x64** and **Linux x64**, while preserving 100% Java 21 specification compatibility.
 
-For more OpenJDK 21 updates specific information such as timelines and contribution guidelines see the [project wiki page](https://wiki.openjdk.org/display/JDKUpdates/JDK+21u/).
+Instead of relying on brittle 30-flag JVM startup scripts, Stratum VM combines HotSpot C2 JIT, G1 / Generational ZGC, locking, OS timer/scheduler, SIMD compression, AES-NI cryptography, NBT serialization, and NIO DirectByteBuffer improvements with a single ergonomic flag: **`-XX:StratumProfile=client`** or **`-XX:StratumProfile=server`**.
 
+> Full multi-environment benchmark & torture-test data: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
+> Upstream OpenJDK README & licensing: **[README.openjdk.md](README.openjdk.md)** · **[LICENSE](LICENSE)**
 
-For build instructions please see the
-[online documentation](https://openjdk.org/groups/build/doc/building.html),
-or either of these files:
+---
 
-- [doc/building.html](doc/building.html) (html version)
-- [doc/building.md](doc/building.md) (markdown version)
+## Highlights at a Glance
 
-See <https://openjdk.org/> for more information about the OpenJDK
-Community and the JDK and see <https://bugs.openjdk.org> for JDK issue
-tracking.
+Measured on **AMD Ryzen 7 5700X (8C/16T)** across **Windows 11 x64** (vs Eclipse Temurin `21.0.12`) and **Ubuntu 24.04 Linux x64** (vs Ubuntu OpenJDK `21.0.13`):
+
+| Workload | Stock OpenJDK 21 | Stratum VM | Improvement |
+| :--- | ---: | ---: | ---: |
+| **Heavy Paper 1.21.4 Server** (1,024 chunks + 320 AI mobs + `randomTickSpeed=60`, 2G–8G) | 4.60–5.91 mspt | **3.95–4.53 mspt** | **up to -23.4% MSPT (+30.2% TPS)** |
+| **Paper 1.21.4 G1GC Total / Max STW Pause** (2G–8G, Win & Linux) | 487–754 ms / up to 60.6 ms | **286–445 ms / 24.2–36.1 ms** | **-34% to -43% GC time, 0 `GCLocker`** |
+| **Paper 1.21.4 GenZGC STW Pause** (2G–8G) | — | **0.017–0.025 ms p95** | **Sub-millisecond, 0 alloc stalls** |
+| **16T Anvil 32KB Chunk Compression Round-Trip** (`zlib-ng` + `libdeflate`) | 85.8 MB/s (Win) / 108.8 (Lin) | **512.5 MB/s (Win) / 452.5 (Lin)** | **4.16× – 5.97× faster** |
+| **16T Netty `AES/CFB8` 4KB Decrypt / Encrypt** (8-way AES-NI intrinsic) | 512.8 / 580.5 MB/s (Win) | **5,602.3 / 1,267.0 MB/s** | **10.92× Dec / 2.18× Enc** |
+| **16T MC Tick Sim** (4-Way Poly + `ReduceAllocationMerges` + `atan2` + AVX2 VarShift) | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× faster, -62.5% alloc** |
+| **16T `DirectByteBuffer` Off-Heap Churn** (`@Contended` + lazy `calloc`) | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54× – 4.42× faster** |
+| **144 Hz / 240 Hz `parkNanos` Under CPU Load** (Windows 11) | +8.25 / +11.19 ms avg | **+0.18 / +0.33 ms avg** | **34× – 46× lower frame jitter** |
+| **G1 JNI Critical Pinning Torture (`-Xmx256m`)** (JEP 423) | **OOM crash** (21–66 `GCLocker` GCs) | **100% PASS (`0` `GCLocker` GCs)** | **Eliminates GCLocker OOMs** |
+| **`-XX:+DisableExplicitGC` Direct Memory Reclaim** (`32m` limit, `160m` alloc) | **OOM crash** (`exit 1`) | **100% PASS** (`9 ms` Win / `85 ms` Lin) | **Prevents spurious Direct OOMs** |
+
+See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full tables across 2G / 4G / 8G heaps, Windows & Linux side-by-side results, trade-off notes, and reproduction steps.
+
+---
+
+## Quickstart & Recommended Launch Flags
+
+Verify your Stratum VM installation and inspect the active ergonomic profile with Unified Logging (`-Xlog:stratum`):
+
+```bash
+java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
+```
+
+```text
+[0.003s][info][stratum] Stratum VM profile 'server' active: GC=G1GC MaxHeap=4096M CodeCache=512M SystemMemoryBarrier=on
+```
+
+> **User flags always win:** Every ergonomic setting applied by `-XX:StratumProfile` uses `FLAG_SET_ERGO_IF_DEFAULT` (or checks whether a `-D` property is unset). Any explicit `-XX:` or `-D` option you supply on the command line always takes precedence.
+
+### Minecraft Server (Paper / Purpur / Folia / Fabric)
+
+- **G1GC (4–12 GB heap, balanced throughput & low pauses):**
+  ```bash
+  java -Xms8G -Xmx8G -XX:+UseG1GC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
+  ```
+- **Generational ZGC (8+ GB heap, sub-millisecond GC pauses — `-XX:+ZGenerational` is default ON):**
+  ```bash
+  java -Xms12G -Xmx12G -XX:+UseZGC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
+  ```
+*(Tip: If cold server startup speed matters more than steady-state page-fault elimination, add `-XX:-AlwaysPreTouch`.)*
+
+### Minecraft Client (Vanilla / Fabric / NeoForge / Modpacks)
+
+- **G1GC (4–8 GB RAM, recommended default):**
+  ```bash
+  java -Xms4G -Xmx4G -XX:+UseG1GC -XX:StratumProfile=client ...
+  ```
+- **Generational ZGC (8+ GB RAM, ultra-smooth frame pacing on heavy modpacks):**
+  ```bash
+  java -Xms6G -Xmx8G -XX:+UseZGC -XX:StratumProfile=client ...
+  ```
+
+---
+
+## Key Optimizations
+
+### 1. C2 JIT Compiler
+- **Reduce Allocation Merges (`-XX:+ReduceAllocationMerges`, default ON):** Backported from OpenJDK 23u (`JDK-8287061`, `JDK-8316991` + 16 crash/correctness fixes). Scalar-replaces `BlockPos`, `Vec3`, nullable `Optional`, and multi-branch `switch` objects merged across `Phi` nodes (`0.00 B/op`).
+- **3–4 Way Polymorphic Inlining with `ciMethod*` Deduplication:** Raises `TypeProfileWidth` default `2` → `4` and deduplicates multiple receiver `Klass*` types that resolve to the same `ciMethod*` (preventing megamorphic collapse in `Block` / `BlockState` / `Entity` hierarchies).
+- **SuperWord AVX2 Variable Vector Shifts:** Auto-vectorizes variable-shift loops (`vpsllvd`/`vpsrlvd`/`vpsravd`) used by chunk `PalettedContainer` / `SimpleBitStorage` bit packing.
+- **x86_64 2× Unrolled Megamorphic Itable Scan:** Unrolls `L_scan_holder` in `macroAssembler_x86.cpp` with safe null-sentinel checks before touching slot 1.
+- **AMD Zen 4/5 AVX-512 Threshold:** Sets `avx3_threshold() = 0` on AMD EVEX CPUs (matching Intel Sapphire Rapids+).
+
+### 2. Garbage Collection & Locking
+- **JEP 423: Region Pinning for G1 (backported from JDK 23u):** Includes `JDK-8318706`, `JDK-8322484` per-thread `G1RegionPinCache`, `JDK-8323610`, `JDK-8329528`, and `JDK-8325857`. Eliminates global `GCLocker` stalls and OOMs during JNI critical sections (LWJGL/OpenGL, Netty, large `Deflater` buffers).
+- **G1 Mutator Refinement Relief (`StratumProfile` active):** Raises synchronous mutator card-refinement threshold to a 4× emergency ceiling while eagerly waking concurrent refinement threads, keeping game tick/render threads free of refinement stalls.
+- **Recursive Lightweight Locking (`-XX:LockingMode=2`, default ON):** Backported from JDK 23u (`JDK-8319797`, `JDK-8319799`, `JDK-8315880`, `JDK-8329757`, `JDK-8323724`). Avoids `ObjectMonitor` inflation on recursive locks and locked `System.identityHashCode` (**3.04× faster**).
+- **Generational ZGC Default & Fixes:** `-XX:+ZGenerational` defaults to `true`, with fixes for `zDirector.cpp` hardcoded `0.0, 0.0` timing rules and `ZCollectedHeap::max_tlab_size()` unit conversion.
+- **`UseSystemMemoryBarrier=true` by default:** Enables OS-assisted asymmetric safepoint barriers (`membarrier` on Linux, `FlushProcessWriteBuffers` on Windows) to remove `lock addl` fencing on every JNI transition.
+
+### 3. Compression, Cryptography, NBT, NIO & Math
+- **`libzip` SIMD Engine (`zlib-ng` 2.3.3 + `libdeflate` v1.27):** Compiled at `OPTIMIZATION := HIGHEST` with AVX2/AVX-512 runtime dispatch, one-shot `libdeflate` fast path for whole-buffer packets/chunks, and `<= 128 KB` stack/reusable scratch copies avoiding JNI critical pinning. Stock `libzip/zlib` is preserved for `libjli` / `libsplashscreen`.
+- **x86_64 AES-NI 8-Way Pipelined `AES/CFB8/NoPadding` C2 Intrinsic:** Accelerates Minecraft online-mode Netty packet encryption (~1.8×) and decryption (**~11–16×**).
+- **NBT `DataInputStream.readUTF` / `DataOutputStream.writeUTF`:** SIMD/SWAR Latin1 fast paths preserving full Modified UTF-8 semantics and `String` immutability.
+- **DirectByteBuffer Overhaul (`Bits.java`, `DirectByteBuffer`, `unsafe.cpp`):**
+  - Bootstrap-safe `@Contended` striped counters for `RESERVED_MEMORY` and `COUNT`.
+  - Lazy zero-page OS allocation (`calloc` via `Unsafe.allocateMemoryZeroed`) for buffers `>= 128 KB` (**193× faster** 16 MB allocation on Windows).
+  - `-XX:+DisableExplicitGC`-safe direct memory reclamation fallback preventing spurious `OutOfMemoryError: Direct buffer memory`.
+- **Inlinable Estrin `Math.atan2`:** Compact (`< 325`-byte) single-division 12-term Estrin minimax implementation in `Math.java` that C2 inlines automatically at default `FreqInlineSize` (**1.35–1.38× faster** than `StrictMath.atan2`, ≤ 2 ULP & semi-monotonic, no FMA fallback cliff).
+
+### 4. Windows & Linux OS Layer
+- **Windows High-Resolution Timers & `PlatformParker`:** Fixes `ForceTimeHighResolution` (`DllMain` → `os::init_2()`), fixes `HighResolutionInterval` (`StackObj`, removes `ms % 10` skip bug breaking `Thread.sleep(50)`), adds 3-state atomic user-space `PlatformParker` fast path + lazy 0.5 ms `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, 10 MHz integer QPC fast path in `os::javaTimeNanos()`, `-XX:+DisableWindowsEcoQoS` (default `true`), and ergonomic `UseAllWindowsProcessorGroups` on Win11 / Server 2022+.
+- **Linux Ergonomics:** Tightens `TimerSlack=1000` (1 µs) under `StratumProfile`, enables silent ergonomic `UseTransparentHugePages` on non-ZGC server heaps, and scales custom ClassLoader dictionaries (`107` → `2048`) for heavy modpacks.
+
+---
+
+## Flag Reference
+
+### New & Changed Default JVM Flags
+
+| Flag | Stratum Default | Upstream JDK 21 Default | Platform | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `-XX:StratumProfile=<mode>` | `"off"` | *(new)* | All | Workload profile: `"off"`, `"client"`, or `"server"`. |
+| `-Xlog:stratum` | *(off)* | *(new tag)* | All | Logs active Stratum profile summary at startup. |
+| `-XX:+ReduceAllocationMerges` | `true` | *(JDK 22+)* | All (C2) | Scalar-replaces Phi-merged allocations (`BlockPos`/`Vec3`/`Optional`). |
+| `-XX:LockingMode` | `2` (`LM_LIGHTWEIGHT`) | `1` (`LM_LEGACY`) | All | Enables Recursive Lightweight Locking by default (product flag). |
+| `-XX:TypeProfileWidth` | `4` | `2` | All | Receiver types profiled per call/cast site (3–4 way poly inlining). |
+| `-XX:+UseSystemMemoryBarrier` | `true` | `false` | Linux / Win | OS-assisted asymmetric safepoint barriers when supported. |
+| `-XX:+ZGenerational` | `true` | `false` | All | Selects Generational ZGC automatically with `-XX:+UseZGC`. |
+| `-XX:+DisableWindowsEcoQoS` | `true` | *(new)* | Windows | Opts JVM out of Windows 11 EcoQoS E-core throttling. |
+| `-XX:+UseAllWindowsProcessorGroups` | `true` *(ergo Win11+)* | `false` | Windows | Enables scheduling across >64 logical CPUs. |
+
+### `-XX:StratumProfile` Ergonomic Matrix
+
+Applied in [stratumProfile.cpp](src/hotspot/share/runtime/stratumProfile.cpp) **only when still at default**:
+
+| Category | Flag / Property | `client` | `server` | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **GC** | `ExplicitGCInvokesConcurrent` | `true` | `true` | Prevents STW Full GC from explicit `System.gc()` calls. |
+| **GC** | `AlwaysPreTouch` | `true` *(if `-Xms==-Xmx >= 2G`)* | `true` | Faults heap pages upfront (override with `-XX:-AlwaysPreTouch`). |
+| **G1GC** | `MaxGCPauseMillis` / `G1ReservePercent` | `35` / `15` | `50` / `20` | Frame pacing vs 20 TPS tick budget + chunk headroom. |
+| **G1GC** | `G1NewSizePercent` / `Max` / `IHOP` | `25` / `50` / `30` | `30` / `50` / `25` | Keeps Young steady; early concurrent marking (`AdaptiveIHOPInitialSamples=1`). |
+| **G1GC** | `G1HeapRegionSize` | `4M` (`≥2G`), `8M` (`≥6G`), `16M` (`≥16G`) | Same | Prevents humongous chunk/Netty allocations. |
+| **G1GC** | `MaxTenuringThreshold` / `SurvivorRatio` | `2` / `32` | `1` / `32` | Reduces survivor copy ping-pong (`TargetSurvivorRatio=90`). |
+| **G1GC** | `G1MixedGCLiveThresholdPercent` / `CountTarget` | `90` / `4` | `90` / `4` | Plus `G1RSetUpdatingPauseTimePercent=5` and 4× mutator refinement relief. |
+| **GenZGC** | `ZAllocationSpikeTolerance` / `SoftMaxHeapSize` | `3.0` / `90%` | `3.0` / `90%` | Plus `ZUncommit=false` (`server`) or `ZUncommitDelay=1800` (`client`). |
+| **TLAB** | `TLABWasteTargetPercent` / `RefillWasteFraction` / `Inc` | `2` / `24` / `16` | `2` / `24` / `16` | Keeps 16–64 KB chunk/lighting arrays in TLAB. |
+| **CodeCache** | `ReservedCodeCacheSize` / `NonNMethod` / `ICBuffer` | `512M` / `16M` / `256K` | `512M` / `16M` / `256K` | Plus `SweeperThreshold=25.0`, `DontCompileHugeMethods=false`. |
+| **C2 JIT** | `InlineSmallCode` / `MaxInlineLevel` / `FreqInlineSize` | `4000` / `20` / `450` | `4000` / `20` / `450` | Pierces Mixin/Codec wrappers (`LoopUnrollLimit=100`). |
+| **C2 JIT** | `LoopStripMiningIter` / `ShortLoop` / `AutoBoxCacheMax` | `4096` / `256` / `2048` | `4096` / `256` / `4096` | Aligned to `16×16×16` chunk sections & `16×16` columns. |
+| **Compiler** | `CICompilerCount` | `clamp(cpus/3, 4, 6)` *(if `≥8` CPUs)* | *(default)* | Prevents JIT bursts from starving client render thread. |
+| **Runtime** | `SymbolTableSize` / `StringTableSize` / `CLD Dict` | `131072` / `131072` / `2048` | `131072` / `262144` / `2048` | Sized for modded/plugin class graphs & NBT keys. |
+| **OS & Props** | `ForceTimeHighResolution` (Win) / `TimerSlack` (Lin) | `true` / `1000` ns | `true` / `1000` ns | Plus Linux silent `UseTransparentHugePages` (non-ZGC `server`). |
+| **OS & Props** | `jdk.nio.maxCachedBufferSize` / `MH.COMPILE_THRESHOLD` | `262144` / `20` | `262144` / `20` | Bounds off-heap cache & reduces DFU/Codec startup churn. |
+
+---
+
+## Building from Source
+
+Reproducible build scripts live in [scripts/](scripts/) and automated GitHub Actions CI & tag releases are defined in [.github/workflows/stratum-release.yml](.github/workflows/stratum-release.yml).
+
+> **Important Build Notes:**
+> - **Linux `--with-zlib=bundled`:** Always configure Linux with `--with-zlib=bundled` so `libzip` compiles Stratum's vendored `zlib-ng 2.3.3` + `libdeflate v1.27` rather than system `zlib1g-dev`. Both `scripts/build-linux.sh` and CI enforce this automatically.
+> - **PaperMC / Purpur / Folia `--without-version-pre`:** Both build scripts and CI pass `--without-version-pre` by default so `java.version` is GA-style (`21.0.14`) rather than `21.0.14-internal` (which PaperMC rejects by default).
+
+### Windows x64 (Visual Studio 2022 + WSL2 / MSYS2 / Git Bash)
+
+```bash
+bash scripts/build-windows.sh
+```
+
+Outputs `build/windows-x86_64-server-release/images/jdk/` and `dist/stratum-vm-<version>-windows-x64.zip` (+ `.sha256`).
+
+### Linux x64 (Ubuntu 24.04 / Native Linux or WSL2)
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  autoconf build-essential ccache file zip unzip \
+  libasound2-dev libcups2-dev libfontconfig1-dev \
+  libx11-dev libxext-dev libxrandr-dev libxrender-dev libxt-dev libxtst-dev \
+  openjdk-21-jdk
+
+bash scripts/build-linux.sh
+```
+
+Outputs `build/linux-x86_64-server-release/images/jdk/` and `dist/stratum-vm-<version>-linux-x64.tar.gz` (+ `.sha256`).
+
+### Running the Included Benchmarks
+
+```bash
+javac benchmarks/StratumBench.java benchmarks/HighLoadStressBench.java
+java -XX:StratumProfile=server -cp benchmarks StratumBench
+java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoadStressBench
+```
+
+---
+
+## クイックスタート (日本語)
+
+**Stratum VM** は、Minecraft（クライアント / 大型 MOD 環境 / Paper・Purpur・Folia サーバー）向けに最適化した OpenJDK 21 LTS フォークです。複雑な JVM 引数を大量に並べる代わりに **`-XX:StratumProfile`** の 1 フラグだけで最適化を有効化できます。
+
+### 推奨起動オプション
+
+```bash
+# Minecraft サーバー (Paper / Purpur / Folia — G1GC / 4–12 GB)
+java -Xms8G -Xmx8G -XX:+UseG1GC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
+
+# Minecraft サーバー (大規模・極低遅延 — Generational ZGC / 8+ GB)
+java -Xms12G -Xmx12G -XX:+UseZGC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
+
+# Minecraft クライアント (標準 G1GC / 4–8 GB)
+java -Xms4G -Xmx4G -XX:+UseG1GC -XX:StratumProfile=client ...
+
+# Minecraft クライアント (大型 MOD / Generational ZGC / 8+ GB)
+java -Xms6G -Xmx8G -XX:+UseZGC -XX:StratumProfile=client ...
+```
+
+- `-XX:+UseZGC` 指定時は **Generational ZGC** (`-XX:+ZGenerational`) が自動有効化されます。
+- 明示的に指定した `-XX:` / `-D` オプションは常にプロファイル設定より優先されます（コールド起動時間を最優先したい場合は `-XX:-AlwaysPreTouch` を併用してください）。
+- Windows 11 x64・Linux x64（Ubuntu 24.04）双方での高負荷 Paper 1.21.4（2G / 4G / 8G）・16 スレッド飽和ストレス・OOM 耐性テストの詳細データは **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** を参照してください。
