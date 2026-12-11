@@ -1,0 +1,385 @@
+name: Stratum VM CI & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      version_opt:
+        description: 'JDK --with-version-opt value'
+        required: false
+        default: 'stratum'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stratum-release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+            conf_name: linux-x86_64-server-release
+            archive_ext: tar.gz
+          - platform: windows-x64
+            os: windows-2022
+            conf_name: windows-x86_64-server-release
+            archive_ext: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            echo "is_tag=true" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          else
+            SHORT_SHA="${GITHUB_SHA::9}"
+            echo "is_tag=false" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=dev-${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          fi
+          VERSION_OPT="${{ inputs.version_opt || 'stratum' }}"
+          echo "version_opt=${VERSION_OPT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Boot JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # ------------------------------------------------------------------------
+      # Linux x64 (ubuntu-24.04) toolchain & build
+      # ------------------------------------------------------------------------
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux-x64'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf \
+            build-essential \
+            ccache \
+            file \
+            libasound2-dev \
+            libcups2-dev \
+            libfontconfig1-dev \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxrender-dev \
+            libxt-dev \
+            libxtst-dev \
+            unzip \
+            zip
+
+      - name: Cache ccache (Linux)
+        if: matrix.platform == 'linux-x64'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: stratum-ccache-linux-x64-${{ github.sha }}
+          restore-keys: |
+            stratum-ccache-linux-x64-
+
+      - name: Configure and build (Linux x64)
+        if: matrix.platform == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Always pass --without-version-pre so java.version has no "-internal"
+          # suffix (PaperMC/Purpur/Folia reject "-internal" pre-release JDKs).
+          # Always pass --with-zlib=bundled on Linux so libzip compiles Stratum's
+          # vendored zlib-ng 2.3.3 + libdeflate v1.27 instead of system zlib1g-dev.
+          bash configure \
+            --with-conf-name="${{ matrix.conf_name }}" \
+            --with-boot-jdk="${JAVA_HOME}" \
+            --with-zlib=bundled \
+            --enable-ccache \
+            --with-vendor-name="Stratum VM" \
+            --with-vendor-url="https://github.com/${GITHUB_REPOSITORY}" \
+            --with-vendor-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues" \
+            --with-vendor-vm-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues" \
+            --with-version-opt="${{ steps.meta.outputs.version_opt }}" \
+            --without-version-pre \
+            --disable-warnings-as-errors || {
+              echo "=== configure failed; dumping config.log ==="
+              cat config.log || true
+              exit 1
+            }
+
+          grep -q '^USE_EXTERNAL_LIBZ:=false$' "build/${{ matrix.conf_name }}/spec.gmk"
+
+          make CONF_NAME="${{ matrix.conf_name }}" JOBS="$(nproc)" GIT= jdk-image
+
+      # ------------------------------------------------------------------------
+      # Windows x64 (windows-2022) toolchain & build
+      # ------------------------------------------------------------------------
+      - name: Setup MSYS2 (Windows)
+        if: matrix.platform == 'windows-x64'
+        uses: msys2/setup-msys2@v2
+        with:
+          install: autoconf make tar unzip zip
+          path-type: minimal
+          release: false
+
+      - name: Configure and build (Windows x64)
+        if: matrix.platform == 'windows-x64'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          BOOT_JDK_POSIX="$(cygpath -u "${JAVA_HOME}")"
+
+          bash configure \
+            --with-conf-name="${{ matrix.conf_name }}" \
+            --with-boot-jdk="${BOOT_JDK_POSIX}" \
+            --with-toolchain-version=2022 \
+            --with-zlib=bundled \
+            --with-vendor-name="Stratum VM" \
+            --with-vendor-url="https://github.com/${GITHUB_REPOSITORY}" \
+            --with-vendor-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues" \
+            --with-vendor-vm-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues" \
+            --with-version-opt="${{ steps.meta.outputs.version_opt }}" \
+            --without-version-pre \
+            --disable-warnings-as-errors || {
+              echo "=== configure failed; dumping config.log ==="
+              cat config.log || true
+              exit 1
+            }
+
+          grep -q '^USE_EXTERNAL_LIBZ:=false$' "build/${{ matrix.conf_name }}/spec.gmk"
+
+          make CONF_NAME="${{ matrix.conf_name }}" JOBS="$(nproc)" GIT= jdk-image
+
+      # ------------------------------------------------------------------------
+      # Smoke verification (both platforms)
+      # ------------------------------------------------------------------------
+      - name: Smoke verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          JDK_DIR="build/${{ matrix.conf_name }}/images/jdk"
+          if [[ "${{ matrix.platform }}" == "windows-x64" ]]; then
+            JAVA="${JDK_DIR}/bin/java.exe"
+            JAVAC="${JDK_DIR}/bin/javac.exe"
+          else
+            JAVA="${JDK_DIR}/bin/java"
+            JAVAC="${JDK_DIR}/bin/javac"
+          fi
+
+          echo "=== [1/6] java -version ==="
+          "${JAVA}" -version
+
+          echo "=== [2/6] -XX:StratumProfile=server -Xlog:stratum ==="
+          OUT_SERVER="$("${JAVA}" -Xms256m -Xmx512m -XX:StratumProfile=server -Xlog:stratum -version 2>&1)"
+          echo "${OUT_SERVER}"
+          grep -q "Stratum VM profile 'server' active" <<< "${OUT_SERVER}"
+
+          echo "=== [3/6] -XX:StratumProfile=client -Xlog:stratum ==="
+          OUT_CLIENT="$("${JAVA}" -Xms256m -Xmx512m -XX:StratumProfile=client -Xlog:stratum -version 2>&1)"
+          echo "${OUT_CLIENT}"
+          grep -q "Stratum VM profile 'client' active" <<< "${OUT_CLIENT}"
+
+          echo "=== [4/6] -XX:+UseG1GC ==="
+          OUT_G1="$("${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:StratumProfile=server -Xlog:stratum -version 2>&1)"
+          echo "${OUT_G1}"
+          grep -q "GC=G1GC" <<< "${OUT_G1}"
+
+          echo "=== [5/6] -XX:+UseZGC (Generational ZGC default) ==="
+          OUT_ZGC="$("${JAVA}" -Xms256m -Xmx512m -XX:+UseZGC -XX:StratumProfile=server -Xlog:stratum -version 2>&1)"
+          echo "${OUT_ZGC}"
+          grep -q "GC=GenZGC" <<< "${OUT_ZGC}"
+
+          echo "=== [6/6] Functional smoke test (zlib-ng/libdeflate, AES/CFB8, NBT UTF) ==="
+          SMOKE_DIR=".stratum-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          cat <<'EOF' > "${SMOKE_DIR}/StratumSmoke.java"
+          import javax.crypto.Cipher;
+          import javax.crypto.spec.IvParameterSpec;
+          import javax.crypto.spec.SecretKeySpec;
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.DataInputStream;
+          import java.io.DataOutputStream;
+          import java.util.Arrays;
+          import java.util.Random;
+          import java.util.zip.Deflater;
+          import java.util.zip.Inflater;
+
+          public class StratumSmoke {
+              public static void main(String[] args) throws Exception {
+                  // 1. Deflater / Inflater (libdeflate one-shot + zlib-ng)
+                  byte[] src = new byte[32768];
+                  new Random(42).nextBytes(src);
+                  byte[] cmp = new byte[40000];
+                  byte[] dst = new byte[32768];
+                  Deflater def = new Deflater(Deflater.DEFAULT_COMPRESSION);
+                  def.setInput(src);
+                  def.finish();
+                  int clen = def.deflate(cmp);
+                  def.end();
+                  Inflater inf = new Inflater();
+                  inf.setInput(cmp, 0, clen);
+                  int dlen = inf.inflate(dst);
+                  inf.end();
+                  if (dlen != src.length || !Arrays.equals(src, dst)) {
+                      throw new AssertionError("zlib roundtrip mismatch");
+                  }
+
+                  // 2. AES/CFB8/NoPadding (C2 intrinsic)
+                  byte[] keyBytes = new byte[16];
+                  new Random(7).nextBytes(keyBytes);
+                  SecretKeySpec key = new SecretKeySpec(keyBytes, "AES");
+                  IvParameterSpec iv = new IvParameterSpec(keyBytes);
+                  Cipher enc = Cipher.getInstance("AES/CFB8/NoPadding");
+                  Cipher dec = Cipher.getInstance("AES/CFB8/NoPadding");
+                  enc.init(Cipher.ENCRYPT_MODE, key, iv);
+                  dec.init(Cipher.DECRYPT_MODE, key, iv);
+                  byte[] plain = new byte[4096];
+                  new Random(99).nextBytes(plain);
+                  byte[] ct = new byte[4096];
+                  byte[] pt = new byte[4096];
+                  for (int i = 0; i < 6000; i++) {
+                      enc.update(plain, 0, plain.length, ct, 0);
+                      dec.update(ct, 0, ct.length, pt, 0);
+                  }
+                  if (!Arrays.equals(plain, pt)) {
+                      throw new AssertionError("AES/CFB8 roundtrip mismatch");
+                  }
+
+                  // 3. DataOutputStream.writeUTF / DataInputStream.readUTF
+                  String[] samples = { "minecraft:stone", "BlockEntities", "日本語テスト_🚀", "" };
+                  ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                  DataOutputStream dos = new DataOutputStream(baos);
+                  for (String s : samples) dos.writeUTF(s);
+                  DataInputStream dis = new DataInputStream(new ByteArrayInputStream(baos.toByteArray()));
+                  for (String s : samples) {
+                      String got = dis.readUTF();
+                      if (!s.equals(got)) {
+                          throw new AssertionError("UTF mismatch: " + s + " != " + got);
+                      }
+                  }
+                  System.out.println("StratumSmoke: ALL CHECKS PASSED");
+              }
+          }
+          EOF
+          "${JAVAC}" "${SMOKE_DIR}/StratumSmoke.java"
+          "${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:StratumProfile=server -cp "${SMOKE_DIR}" StratumSmoke
+          "${JAVA}" -Xms256m -Xmx512m -XX:+UseZGC -XX:StratumProfile=server -cp "${SMOKE_DIR}" StratumSmoke
+
+      # ------------------------------------------------------------------------
+      # Package release archive + SHA256
+      # ------------------------------------------------------------------------
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          JDK_DIR="build/${{ matrix.conf_name }}/images/jdk"
+          BUNDLE_BASE="stratum-vm-${{ steps.meta.outputs.release_tag }}-${{ matrix.platform }}"
+          ARCHIVE_NAME="${BUNDLE_BASE}.${{ matrix.archive_ext }}"
+          mkdir -p dist
+
+          STAGE_DIR=".stratum-stage"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}"
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
+          cp -a "${JDK_DIR}" "${STAGE_DIR}/${BUNDLE_BASE}"
+
+          if [[ "${{ matrix.archive_ext }}" == "tar.gz" ]]; then
+            tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_NAME}" "${BUNDLE_BASE}"
+          else
+            if command -v zip >/dev/null 2>&1; then
+              (
+                cd "${STAGE_DIR}"
+                zip -q -r -9 "../dist/${ARCHIVE_NAME}" "${BUNDLE_BASE}"
+              )
+            elif command -v 7z >/dev/null 2>&1; then
+              (
+                cd "${STAGE_DIR}"
+                7z a -tzip -mx=9 -bso0 -bsp0 "../dist/${ARCHIVE_NAME}" "${BUNDLE_BASE}"
+              )
+            else
+              powershell.exe -NoProfile -NonInteractive -Command \
+                "Compress-Archive -Path '${STAGE_DIR}\\${BUNDLE_BASE}' -DestinationPath 'dist\\${ARCHIVE_NAME}' -CompressionLevel Optimal -Force"
+            fi
+          fi
+
+          (
+            cd dist
+            sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+            cat "${ARCHIVE_NAME}.sha256"
+          )
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stratum-vm-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify and combine SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for sha in *.sha256; do
+            sha256sum -c "${sha}"
+          done
+          cat *.sha256 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "Stratum VM ${TAG}" \
+              --generate-notes
+          fi
