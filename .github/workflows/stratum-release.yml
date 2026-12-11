@@ -18,6 +18,11 @@ on:
         required: false
         default: 'stratum'
         type: string
+      enable_lto:
+        description: 'Enable HotSpot Link-Time Optimization (--enable-jvm-feature-link-time-opt)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -64,6 +69,8 @@ jobs:
           fi
           VERSION_OPT="${{ inputs.version_opt || 'stratum' }}"
           echo "version_opt=${VERSION_OPT}" >> "${GITHUB_OUTPUT}"
+          ENABLE_LTO="${{ inputs.enable_lto == true && 'true' || 'false' }}"
+          echo "enable_lto=${ENABLE_LTO}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup Boot JDK 21
         uses: actions/setup-java@v4
@@ -114,24 +121,34 @@ jobs:
           # suffix (PaperMC/Purpur/Folia reject "-internal" pre-release JDKs).
           # Always pass --with-zlib=bundled on Linux so libzip compiles Stratum's
           # vendored zlib-ng 2.3.3 + libdeflate v1.27 instead of system zlib1g-dev.
-          bash configure \
-            --with-conf-name="${{ matrix.conf_name }}" \
-            --with-boot-jdk="${JAVA_HOME}" \
-            --with-zlib=bundled \
-            --enable-ccache \
-            --with-vendor-name="Stratum VM" \
-            --with-vendor-url="https://github.com/${GITHUB_REPOSITORY}" \
-            --with-vendor-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues" \
-            --with-vendor-vm-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues" \
-            --with-version-opt="${{ steps.meta.outputs.version_opt }}" \
-            --without-version-pre \
-            --disable-warnings-as-errors || {
-              echo "=== configure failed; dumping config.log ==="
-              cat config.log || true
-              exit 1
-            }
+          CONFIGURE_ARGS=(
+            --with-conf-name="${{ matrix.conf_name }}"
+            --with-boot-jdk="${JAVA_HOME}"
+            --with-zlib=bundled
+            --enable-ccache
+            --with-vendor-name="Stratum VM"
+            --with-vendor-url="https://github.com/${GITHUB_REPOSITORY}"
+            --with-vendor-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues"
+            --with-vendor-vm-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues"
+            --with-version-opt="${{ steps.meta.outputs.version_opt }}"
+            --without-version-pre
+            --disable-warnings-as-errors
+          )
+          if [[ "${{ steps.meta.outputs.enable_lto }}" == "true" ]]; then
+            echo "Enabling HotSpot LTO (--enable-jvm-feature-link-time-opt)"
+            CONFIGURE_ARGS+=(--enable-jvm-feature-link-time-opt)
+          fi
+
+          bash configure "${CONFIGURE_ARGS[@]}" || {
+            echo "=== configure failed; dumping config.log ==="
+            cat config.log || true
+            exit 1
+          }
 
           grep -q '^USE_EXTERNAL_LIBZ:=false$' "build/${{ matrix.conf_name }}/spec.gmk"
+          if [[ "${{ steps.meta.outputs.enable_lto }}" == "true" ]]; then
+            grep -qE '^JVM_FEATURES_server[[:space:]]*:?=.*\blink-time-opt\b' "build/${{ matrix.conf_name }}/spec.gmk"
+          fi
 
           make CONF_NAME="${{ matrix.conf_name }}" JOBS="$(nproc)" GIT= jdk-image
 
@@ -153,24 +170,34 @@ jobs:
           set -euo pipefail
           BOOT_JDK_POSIX="$(cygpath -u "${JAVA_HOME}")"
 
-          bash configure \
-            --with-conf-name="${{ matrix.conf_name }}" \
-            --with-boot-jdk="${BOOT_JDK_POSIX}" \
-            --with-toolchain-version=2022 \
-            --with-zlib=bundled \
-            --with-vendor-name="Stratum VM" \
-            --with-vendor-url="https://github.com/${GITHUB_REPOSITORY}" \
-            --with-vendor-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues" \
-            --with-vendor-vm-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues" \
-            --with-version-opt="${{ steps.meta.outputs.version_opt }}" \
-            --without-version-pre \
-            --disable-warnings-as-errors || {
-              echo "=== configure failed; dumping config.log ==="
-              cat config.log || true
-              exit 1
-            }
+          CONFIGURE_ARGS=(
+            --with-conf-name="${{ matrix.conf_name }}"
+            --with-boot-jdk="${BOOT_JDK_POSIX}"
+            --with-toolchain-version=2022
+            --with-zlib=bundled
+            --with-vendor-name="Stratum VM"
+            --with-vendor-url="https://github.com/${GITHUB_REPOSITORY}"
+            --with-vendor-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues"
+            --with-vendor-vm-bug-url="https://github.com/${GITHUB_REPOSITORY}/issues"
+            --with-version-opt="${{ steps.meta.outputs.version_opt }}"
+            --without-version-pre
+            --disable-warnings-as-errors
+          )
+          if [[ "${{ steps.meta.outputs.enable_lto }}" == "true" ]]; then
+            echo "Enabling HotSpot LTO (--enable-jvm-feature-link-time-opt)"
+            CONFIGURE_ARGS+=(--enable-jvm-feature-link-time-opt)
+          fi
+
+          bash configure "${CONFIGURE_ARGS[@]}" || {
+            echo "=== configure failed; dumping config.log ==="
+            cat config.log || true
+            exit 1
+          }
 
           grep -q '^USE_EXTERNAL_LIBZ:=false$' "build/${{ matrix.conf_name }}/spec.gmk"
+          if [[ "${{ steps.meta.outputs.enable_lto }}" == "true" ]]; then
+            grep -qE '^JVM_FEATURES_server[[:space:]]*:?=.*\blink-time-opt\b' "build/${{ matrix.conf_name }}/spec.gmk"
+          fi
 
           make CONF_NAME="${{ matrix.conf_name }}" JOBS="$(nproc)" GIT= jdk-image
 
@@ -309,6 +336,8 @@ jobs:
           mkdir -p "${STAGE_DIR}"
           trap 'rm -rf "${STAGE_DIR}"' EXIT
           cp -a "${JDK_DIR}" "${STAGE_DIR}/${BUNDLE_BASE}"
+          # Strip external debug symbols from the runtime release archive (matches Temurin/Zulu packaging)
+          find "${STAGE_DIR}/${BUNDLE_BASE}" -type f \( -name '*.debuginfo' -o -name '*.pdb' -o -name '*.map' \) -delete
 
           if [[ "${{ matrix.archive_ext }}" == "tar.gz" ]]; then
             tar -C "${STAGE_DIR}" -czf "dist/${ARCHIVE_NAME}" "${BUNDLE_BASE}"
@@ -372,6 +401,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         shell: bash
         run: |
@@ -379,7 +409,15 @@ jobs:
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
           else
-            gh release create "${TAG}" release-assets/* \
-              --title "Stratum VM ${TAG}" \
+            RELEASE_FLAGS=(
+              --title "Stratum VM ${TAG}"
               --generate-notes
+            )
+            # Auto-detect SemVer pre-release tags (0.x like v0.3.0, or hyphenated
+            # suffixes like v1.0.0-rc1 / v1.0.0-beta.2) and mark --prerelease.
+            if [[ "${TAG}" =~ ^v0\. || "${TAG}" == *-* ]]; then
+              echo "Detected SemVer pre-release tag '${TAG}'; enabling --prerelease"
+              RELEASE_FLAGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" release-assets/* "${RELEASE_FLAGS[@]}"
           fi
