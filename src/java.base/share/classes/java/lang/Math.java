@@ -610,8 +610,66 @@ public final class Math {
      */
     @IntrinsicCandidate
     public static double atan2(double y, double x) {
-        return StrictMath.atan2(y, x); // default impl. delegates to StrictMath
+        double ay = abs(y);
+        double ax = abs(x);
+        double u = min(ay, ax);
+        double v = max(ay, ax);
+        if (!(v >= 0x1p-960 && v <= 0x1p960 && u > 0.0)) {
+            return StrictMath.atan2(y, x);
+        }
+        // Single-division reduction into |r| <= tan(pi/8), compact enough for C2 inlining.
+        boolean big = u > ATAN2_TAN_PI_8 * v;
+        double num = big ? (u - v) : u;
+        double den = big ? (u + v) : v;
+        double r = num / den;
+
+        // 12-term Estrin minimax polynomial (depth 4, zero array loads, fast with or without FMA).
+        double z = r * r;
+        double z2 = z * z;
+        double z4 = z2 * z2;
+        double p01 = z * ATAN2_C5  + ATAN2_C3;
+        double p23 = z * ATAN2_C9  + ATAN2_C7;
+        double p45 = z * ATAN2_C13 + ATAN2_C11;
+        double p67 = z * ATAN2_C17 + ATAN2_C15;
+        double p89 = z * ATAN2_C21 + ATAN2_C19;
+        double pAB = z * ATAN2_C25 + ATAN2_C23;
+
+        double q0 = z2 * p23 + p01;
+        double q1 = z2 * p67 + p45;
+        double q2 = z2 * pAB + p89;
+        double poly = (r * z) * (z4 * (z4 * q2 + q1) + q0);
+
+        double bHi = big ? ATAN2_PI4_HI : 0.0;
+        double bLo = big ? ATAN2_PI4_LO : 0.0;
+        double hi = bHi + r;
+        double lo = ((bHi - hi) + r) + (bLo + poly);
+        double res = (ay > ax) ? ((ATAN2_PI2_HI - hi) + (ATAN2_PI2_LO - lo)) : (hi + lo);
+        if (x < 0.0) {
+            res = (ATAN2_PI_HI - res) + ATAN2_PI_LO;
+        }
+        return (y < 0.0) ? -res : res;
     }
+
+    private static final double ATAN2_TAN_PI_8 =  0x1.a827999fcef32p-2; // sqrt(2) - 1 = tan(pi/8)
+    private static final double ATAN2_PI4_HI   =  0x1.921fb54442d18p-1;
+    private static final double ATAN2_PI4_LO   =  0x1.1a62633145c07p-55;
+    private static final double ATAN2_PI2_HI   =  0x1.921fb54442d18p0;
+    private static final double ATAN2_PI2_LO   =  0x1.1a62633145c07p-54;
+    private static final double ATAN2_PI_HI    =  0x1.921fb54442d18p1;
+    private static final double ATAN2_PI_LO    =  0x1.1a62633145c07p-53;
+    // Degree-25 minimax polynomial coefficients for (atan(r) - r) / r^3 on |r| <= tan(pi/8).
+    private static final double ATAN2_C3       = -0x1.5555555555555p-2;
+    private static final double ATAN2_C5       =  0x1.9999999999953p-3;
+    private static final double ATAN2_C7       = -0x1.249249248d7eep-3;
+    private static final double ATAN2_C9       =  0x1.c71c71c304b68p-4;
+    private static final double ATAN2_C11      = -0x1.745d165df3f95p-4;
+    private static final double ATAN2_C13      =  0x1.3b1392d9e785cp-4;
+    private static final double ATAN2_C15      = -0x1.110e880a7a521p-4;
+    private static final double ATAN2_C17      =  0x1.e19a13b9fc6dfp-5;
+    private static final double ATAN2_C19      = -0x1.ac7a938b69c93p-5;
+    private static final double ATAN2_C21      =  0x1.74ddd408bb4c1p-5;
+    private static final double ATAN2_C23      = -0x1.1b33b923aa954p-5;
+    private static final double ATAN2_C25      =  0x1.0ad36a455cafbp-6;
 
     /**
      * Returns the value of the first argument raised to the power of the

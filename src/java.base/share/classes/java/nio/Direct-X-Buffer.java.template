@@ -86,6 +86,10 @@ class Direct$Type$Buffer$RW$$BO$
         }
     }
 
+    // Threshold above which direct buffers use OS demand-zero calloc allocation
+    // to avoid eagerly faulting every page before the buffer is written.
+    private static final long LAZY_ZERO_THRESHOLD = 128 * 1024;
+
     private final Cleaner cleaner;
 
     public Cleaner cleaner() { return cleaner; }
@@ -111,13 +115,17 @@ class Direct$Type$Buffer$RW$$BO$
         Bits.reserveMemory(size, cap);
 
         long base = 0;
+        boolean lazyZeroed = size >= LAZY_ZERO_THRESHOLD;
         try {
-            base = UNSAFE.allocateMemory(size);
+            base = lazyZeroed ? UNSAFE.allocateMemoryZeroed(size)
+                              : UNSAFE.allocateMemory(size);
         } catch (OutOfMemoryError x) {
             Bits.unreserveMemory(size, cap);
             throw x;
         }
-        UNSAFE.setMemory(base, size, (byte) 0);
+        if (!lazyZeroed) {
+            UNSAFE.setMemory(base, size, (byte) 0);
+        }
         if (pa && (base % ps != 0)) {
             // Round up to page boundary
             address = base + ps - (base & (ps - 1));
