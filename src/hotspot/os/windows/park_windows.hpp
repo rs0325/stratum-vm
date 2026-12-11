@@ -58,14 +58,30 @@ class PlatformParker {
   NONCOPYABLE(PlatformParker);
 
  protected:
+  // User-space permit / waiter state:
+  //   0 = idle, no permit
+  //   1 = permit available (unparked while not blocked)
+  //  -1 = thread is armed / blocked in kernel wait
+  volatile int _counter;
+  bool _timer_init_failed;
   HANDLE _ParkHandle;
+  HANDLE _TimerHandle; // Lazily created high-resolution waitable timer
 
  public:
-  PlatformParker() {
-    _ParkHandle = CreateEvent (nullptr, true, false, nullptr) ;
-    guarantee(_ParkHandle != nullptr, "invariant") ;
+  PlatformParker() :
+    _counter(0),
+    _timer_init_failed(false),
+    _ParkHandle(nullptr),
+    _TimerHandle(nullptr) {
+    // Auto-reset event: pairs with the 3-state atomic _counter protocol so
+    // uncontended unpark()/park() avoid Win32 kernel syscalls completely.
+    _ParkHandle = CreateEvent(nullptr, false, false, nullptr);
+    guarantee(_ParkHandle != nullptr, "invariant");
   }
   ~PlatformParker() {
+    if (_TimerHandle != nullptr) {
+      CloseHandle(_TimerHandle);
+    }
     CloseHandle(_ParkHandle);
   }
 };

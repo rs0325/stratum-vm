@@ -110,6 +110,16 @@
 #include <winsock2.h>
 #include <versionhelpers.h>
 
+// Windows 10 1803+ per-timer high-resolution waitable timer flag (0.5ms
+// precision without globally raising the OS timer interrupt rate).
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+typedef BOOL (WINAPI *SetProcessInformationFnPtr)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+#endif
+
 // for timer info max values which include all bits
 #define ALL_64_BITS CONST64(-1)
 
@@ -144,6 +154,7 @@ LPTOP_LEVEL_EXCEPTION_FILTER previousUnhandledExceptionFilter = nullptr;
 
 HINSTANCE vm_lib_handle;
 static bool _high_res_timer_active = false;
+static bool _has_high_res_waitable_timer = false;
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   switch (reason) {
@@ -4735,6 +4746,47 @@ jint os::init_2(void) {
     }
   }
 
+  // Probe Windows 10 1803+ high-resolution waitable timer support once at VM
+  // startup. Falls back cleanly to WaitForSingleObject + HighResolutionInterval
+  // on older Windows versions (Windows 10 < 1803 / Server 2016).
+  HANDLE hr_timer_probe = ::CreateWaitableTimerExW(nullptr, nullptr,
+                                                   CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                   TIMER_ALL_ACCESS);
+  if (hr_timer_probe != nullptr) {
+    ::CloseHandle(hr_timer_probe);
+    _has_high_res_waitable_timer = true;
+  }
+  log_info(os)("Windows high-resolution waitable timer (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) is%s available.",
+               _has_high_res_waitable_timer ? "" : " not");
+
+  // Disable Windows 11 EcoQoS process power throttling so JVM threads are not
+  // opportunistically parked on E-cores or frequency-throttled.
+  if (DisableWindowsEcoQoS) {
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+    HMODULE kernel32 = ::GetModuleHandle(TEXT("kernel32.dll"));
+    SetProcessInformationFnPtr set_process_info = (kernel32 != nullptr)
+      ? reinterpret_cast<SetProcessInformationFnPtr>(::GetProcAddress(kernel32, "SetProcessInformation"))
+      : nullptr;
+    if (set_process_info != nullptr) {
+      PROCESS_POWER_THROTTLING_STATE power_throttling = {};
+      power_throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+      power_throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+      power_throttling.StateMask = 0;
+      if (set_process_info(::GetCurrentProcess(), ProcessPowerThrottling,
+                           &power_throttling, static_cast<DWORD>(sizeof(power_throttling)))) {
+        log_info(os)("Disabled Windows EcoQoS process power throttling (PROCESS_POWER_THROTTLING_EXECUTION_SPEED=0).");
+      } else {
+        DWORD err = ::GetLastError();
+        log_info(os)("SetProcessInformation(ProcessPowerThrottling) failed (error=%lu); continuing with default QoS.", err);
+      }
+    } else {
+      log_info(os)("SetProcessInformation API is not available; cannot disable Windows EcoQoS.");
+    }
+#else
+    log_info(os)("PROCESS_POWER_THROTTLING_CURRENT_VERSION not available in build SDK; skipping EcoQoS disable.");
+#endif
+  }
+
   const bool numa_requested = UseNUMA;
   UseNUMA = false; // We don't fully support this yet
 
@@ -5757,49 +5809,191 @@ void PlatformEvent::unpark() {
 // JSR166
 // -------------------------------------------------------
 
-// The Windows implementation of Park is very straightforward: Basic
-// operations on Win32 Events turn out to have the right semantics to
-// use them directly.
+// Windows Parker combines a 3-state user-space atomic permit (_counter: 0 idle,
+// 1 permit available, -1 armed/blocked) with an auto-reset Win32 Event and a
+// lazily allocated CREATE_WAITABLE_TIMER_HIGH_RESOLUTION timer:
+//   - Uncontended unpark()/park() complete entirely in user space with zero
+//     Win32 kernel syscalls.
+//   - Relative timed parkNanos() preserves full nanosecond precision (100ns
+//     ticks) with ~0.5ms resolution on Windows 10 1803+ without altering the
+//     global OS timer tick rate.
 
 void Parker::park(bool isAbsolute, jlong time) {
   guarantee(_ParkHandle != nullptr, "invariant");
-  // First, demultiplex/decode time arguments
-  if (time < 0) { // don't wait
+
+  // Fast path: consume an already-available permit in user space with zero
+  // kernel syscalls and zero thread-state transitions. Atomic::xchg provides
+  // the full memory barrier required by JMM happens-before for unpark->park.
+  if (Atomic::load(&_counter) > 0) {
+    Atomic::xchg(&_counter, 0);
     return;
-  } else if (time == 0 && !isAbsolute) {
-    time = INFINITE;
-  } else if (isAbsolute) {
-    time -= os::javaTimeMillis(); // convert to relative time
-    if (time <= 0) {  // already elapsed
-      return;
-    }
-  } else { // relative
-    time /= 1000000;  // Must coarsen from nanos to millis
-    if (time == 0) {  // Wait for the minimal time unit if zero
-      time = 1;
-    }
   }
 
   JavaThread* thread = JavaThread::current();
 
-  // Don't wait if interrupted or already triggered
-  if (thread->is_interrupted(false) ||
-      WaitForSingleObject(_ParkHandle, 0) == WAIT_OBJECT_0) {
-    ResetEvent(_ParkHandle);
+  // Avoid state transitions if an interrupt is already pending.
+  if (thread->is_interrupted(false)) {
     return;
-  } else {
-    ThreadBlockInVM tbivm(thread);
-    OSThreadWaitState osts(thread->osthread(), false /* not Object.wait() */);
-
-    HighResolutionInterval hri(time == INFINITE ? 0 : time);
-    WaitForSingleObject(_ParkHandle, time);
-    ResetEvent(_ParkHandle);
   }
+
+  // Demultiplex/decode time arguments while preserving full nanosecond
+  // precision for relative waits.
+  if (time < 0 || (isAbsolute && time == 0)) { // don't wait
+    return;
+  }
+
+  const bool is_timed = (time > 0);
+  jlong abs_millis = 0;
+  if (isAbsolute) {
+    abs_millis = time;
+    if (abs_millis - os::javaTimeMillis() <= 0) { // already elapsed
+      return;
+    }
+  }
+
+  // Enter safepoint-safe blocked state. Once _thread_blocked we must not
+  // access Java interrupt state; any concurrent interrupt calls
+  // parker()->unpark(), updating _counter to 1 (and signaling _ParkHandle
+  // if we have already transitioned _counter to -1).
+  ThreadBlockInVM tbivm(thread);
+
+  // Transition _counter: 0 -> -1 (armed to block).
+  // If a concurrent unpark() set _counter to 1, consume it and return.
+  if (Atomic::cmpxchg(&_counter, 0, -1) != 0) {
+    Atomic::xchg(&_counter, 0);
+    return;
+  }
+
+  OSThreadWaitState osts(thread->osthread(), false /* not Object.wait() */);
+
+  if (!is_timed) {
+    // Unbounded wait: loop while _counter < 0 to absorb any stale auto-reset
+    // SetEvent left over from a prior timed-out race.
+    while (Atomic::load_acquire(&_counter) < 0) {
+      DWORD rv = ::WaitForSingleObject(_ParkHandle, INFINITE);
+      assert(rv == WAIT_OBJECT_0, "WaitForSingleObject failed");
+    }
+  } else {
+    // Timed wait: lazily create a per-thread high-resolution waitable timer on
+    // Windows 10 1803+, falling back to WaitForSingleObject +
+    // HighResolutionInterval on older Windows releases.
+    if (_has_high_res_waitable_timer && _TimerHandle == nullptr && !_timer_init_failed) {
+      _TimerHandle = ::CreateWaitableTimerExW(nullptr, nullptr,
+                                              CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                              TIMER_ALL_ACCESS);
+      if (_TimerHandle == nullptr) {
+        _timer_init_failed = true;
+      }
+    }
+
+    const jlong MAX_WAIT_MILLIS = 0x10000000; // ~3.1 days; avoids DWORD and 100ns tick overflow
+    bool use_hr_timer = (_TimerHandle != nullptr);
+
+    if (use_hr_timer) {
+      if (!isAbsolute) {
+        // Relative wait: round up to 100ns ticks without overflowing max_jlong.
+        jlong ticks = time / 100;
+        if (time % 100 != 0) {
+          ticks++;
+        }
+        LARGE_INTEGER dueTime;
+        dueTime.QuadPart = -ticks;
+        if (::SetWaitableTimer(_TimerHandle, &dueTime, 0, nullptr, nullptr, FALSE)) {
+          HANDLE handles[2] = { _ParkHandle, _TimerHandle };
+          DWORD rv = WAIT_FAILED;
+          while (Atomic::load_acquire(&_counter) < 0) {
+            rv = ::WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            assert(rv == WAIT_OBJECT_0 || rv == WAIT_OBJECT_0 + 1, "WaitForMultipleObjects failed");
+            if (rv != WAIT_OBJECT_0) {
+              break;
+            }
+          }
+          if (rv != WAIT_OBJECT_0 + 1) {
+            ::CancelWaitableTimer(_TimerHandle);
+          }
+        } else {
+          use_hr_timer = false;
+        }
+      } else {
+        // Absolute wait (epoch millis): chunk very large deadlines so
+        // chunk_ms * 10000LL can never overflow LONGLONG.
+        while (Atomic::load_acquire(&_counter) < 0) {
+          jlong millis = abs_millis - os::javaTimeMillis();
+          if (millis <= 0) {
+            break;
+          }
+          jlong chunk_ms = (millis > MAX_WAIT_MILLIS) ? MAX_WAIT_MILLIS : millis;
+          LARGE_INTEGER dueTime;
+          dueTime.QuadPart = -(chunk_ms * 10000LL);
+          if (!::SetWaitableTimer(_TimerHandle, &dueTime, 0, nullptr, nullptr, FALSE)) {
+            use_hr_timer = false;
+            break;
+          }
+          HANDLE handles[2] = { _ParkHandle, _TimerHandle };
+          DWORD rv = WAIT_FAILED;
+          while (Atomic::load_acquire(&_counter) < 0) {
+            rv = ::WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            assert(rv == WAIT_OBJECT_0 || rv == WAIT_OBJECT_0 + 1, "WaitForMultipleObjects failed");
+            if (rv != WAIT_OBJECT_0) {
+              break;
+            }
+          }
+          if (rv != WAIT_OBJECT_0 + 1) {
+            ::CancelWaitableTimer(_TimerHandle);
+            break;
+          }
+          // Full remaining wait fit in one chunk: exit immediately rather than
+          // re-checking coarse GetSystemTimeAsFileTime (15.6ms ticks).
+          if (millis <= MAX_WAIT_MILLIS) {
+            break;
+          }
+        }
+      }
+    }
+
+    if (!use_hr_timer && Atomic::load_acquire(&_counter) < 0) {
+      // Fallback path for Windows 10 < 1803 / Server 2016 (or timer failure).
+      jlong millis;
+      if (isAbsolute) {
+        millis = abs_millis - os::javaTimeMillis();
+      } else {
+        millis = time / NANOSECS_PER_MILLISEC;
+        if (millis == 0) {
+          millis = 1;
+        }
+      }
+      while (Atomic::load_acquire(&_counter) < 0 && millis > 0) {
+        DWORD prd = (millis > MAX_WAIT_MILLIS) ? (DWORD)MAX_WAIT_MILLIS : (DWORD)millis;
+        HighResolutionInterval hri(prd);
+        DWORD rv = ::WaitForSingleObject(_ParkHandle, prd);
+        assert(rv == WAIT_OBJECT_0 || rv == WAIT_TIMEOUT, "WaitForSingleObject failed");
+        if (rv == WAIT_TIMEOUT) {
+          if (isAbsolute) {
+            if (millis <= MAX_WAIT_MILLIS) {
+              break;
+            }
+            millis = abs_millis - os::javaTimeMillis();
+          } else {
+            millis -= prd;
+          }
+        }
+      }
+    }
+  }
+
+  // Clear _counter to 0 with a full memory barrier before exiting _thread_blocked.
+  Atomic::xchg(&_counter, 0);
 }
 
 void Parker::unpark() {
   guarantee(_ParkHandle != nullptr, "invariant");
-  SetEvent(_ParkHandle);
+  // Transitions for _counter:
+  //    0 => 1 : permit granted in user space (no kernel syscall)
+  //    1 => 1 : idempotent permit (no kernel syscall)
+  //   -1 => 1 : thread is armed/blocked in kernel wait; wake it via SetEvent
+  if (Atomic::xchg(&_counter, 1) < 0) {
+    ::SetEvent(_ParkHandle);
+  }
 }
 
 // Platform Monitor implementation
