@@ -46,6 +46,14 @@ JNIEXPORT jint JNICALL
 Java_java_util_zip_CRC32_updateBytes0(JNIEnv *env, jclass cls, jint crc,
                                          jarray b, jint off, jint len)
 {
+    if (len <= 0) {
+        return crc;
+    }
+    if (len <= 8192) {
+        Bytef stack_buf[8192];
+        (*env)->GetByteArrayRegion(env, (jbyteArray)b, off, len, (jbyte *)stack_buf);
+        return crc32(crc, stack_buf, len);
+    }
     Bytef *buf = (*env)->GetPrimitiveArrayCritical(env, b, 0);
     if (buf) {
         crc = crc32(crc, buf + off, len);
