@@ -178,4 +178,82 @@ java -XX:StratumProfile=server -cp benchmarks StratumBench
 # 16-thread full-core saturation stress suite
 java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoadStressBench
 java -Xms2G -Xmx2G -XX:+UseZGC  -XX:StratumProfile=server -cp benchmarks HighLoadStressBench
+
+# Noise-free isolated Google Cloud benchmark (ephemeral VM auto-deleted on exit)
+bash scripts/gcp-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --suite all --heaps "4G 8G"
 ```
+
+---
+
+## 7. Environment 3: Isolated Google Cloud `c3d-standard-8` (AMD EPYC 9B14 Genoa Zen 4 / AVX-512)
+
+To eliminate local desktop / background workload interference and validate Stratum VM's **Zen 4 AVX-512 (`avx3_threshold() = 0`)** and **Tier A (Tracks A1–A4)** changes on dedicated cloud server silicon, we provisioned an ephemeral **`c3d-standard-8`** Spot VM via [`scripts/gcp-bench.sh`](../scripts/gcp-bench.sh) (`unattended-upgrades` / `apt-daily` timers stopped during runs, VM automatically deleted on exit).
+
+| Field | Value |
+| :--- | :--- |
+| **Provider / Machine** | Google Cloud Compute Engine `c3d-standard-8` (Spot, `asia-east1-a`) |
+| **CPU** | **AMD EPYC 9B14 (Genoa, Zen 4, AVX-512)** — 8 vCPUs |
+| **Memory / Disk** | 31 GiB RAM / 60 GB `hyperdisk-balanced` |
+| **OS / Kernel** | Ubuntu 24.04 LTS (`Linux 7.0.0-1021-gcp x86_64`) |
+| **Baseline JVM** | Eclipse Temurin `21.0.13.1+2-LTS` |
+| **Stratum VM** | `21.0.14+-stratum` (Tier A build, bundled `zlib-ng 2.3.3` + `libdeflate v1.27`) |
+
+### 7.1 Single-Thread Microbenchmarks (`StratumBench`, 2 GB GenZGC)
+
+| Workload | Temurin 21.0.13.1 (`GenZGC`) | Stratum VM (`StratumProfile=server -XX:+UseZGC`) | Improvement |
+| :--- | ---: | ---: | ---: |
+| **Anvil 32 KB Deflate** | 67.9 MB/s | **161.6 MB/s** | **2.38×** |
+| **Anvil 32 KB Inflate** | 597.3 MB/s | **1,351.7 MB/s** | **2.26×** |
+| **Netty `AES/CFB8` 4 KB Encrypt** | 43.9 MB/s | **64.4 MB/s** | **1.47×** |
+| **Netty `AES/CFB8` 4 KB Decrypt** | 43.9 MB/s | **631.1 MB/s** | **14.38×** |
+| **NBT `DataInputStream.readUTF`** | 15.51 M strings/s | **36.64 M strings/s** | **2.36×** |
+| **JNI Transition (`Runtime.maxMemory`)** | 12.09 ns (82.7 M/s) | **10.62 ns (94.1 M/s)** | **1.14×** |
+| **`Thread.sleep(50)` 20 TPS Overshoot** | 0.09 ms avg / 0.10 ms max | **0.04 ms avg / 0.05 ms max** | **2.25× lower** |
+| **`LockSupport.parkNanos(5ms)` Overshoot** | 0.07 ms avg / 0.08 ms max | **0.02 ms avg / 0.04 ms max** | **3.50× lower** |
+
+### 7.2 8-Thread Full-Core Saturation Stress (`HighLoadStressBench --threads=8`, 4 GB Heap)
+
+| Workload | Temurin 21 G1 | Temurin 21 GenZGC | Stratum G1 (`server`) | Stratum GenZGC (`server`) | Best Improvement vs Temurin |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **8T Anvil 32 KB Round-Trip** | 48.0 MB/s | 48.1 MB/s | **322.3 MB/s** | **323.1 MB/s** | **6.72× faster** |
+| **8T Netty `AES/CFB8` 4 KB Encrypt** | 308.6 MB/s | 329.3 MB/s | **502.2 MB/s** | **503.9 MB/s** | **1.63× faster** |
+| **8T Netty `AES/CFB8` 4 KB Decrypt** | 314.9 MB/s | 329.6 MB/s | **2,465.8 MB/s** | **2,437.4 MB/s** | **7.83× faster** |
+| **8T NBT `writeUTF+readUTF`** | 30.15 M/s | 31.68 M/s | **47.34 M/s** | **37.34 M/s** | **1.57× faster (G1)** |
+| **8T MC Tick Sim (Poly+RAM+atan2)** | 190.97 Mops/s (`64 B/op`) | 178.09 Mops/s (`64 B/op`) | **297.60 Mops/s (`24 B/op`)** | **278.54 Mops/s (`24 B/op`)** | **+55.8% G1 / +56.4% ZGC, -62.5% alloc** |
+| **8T `RecursiveLock(d=8)` + `idHash`** | 17.39 Mops/s | 18.14 Mops/s | 18.21 Mops/s | **26.64 Mops/s** | **1.47× faster (GenZGC)** |
+| **8T `DirectByteBuffer` Churn** | 195.3 K/s | 163.1 K/s | **413.5 K/s** | **538.4 K/s** | **3.30× ZGC / 2.12× G1** |
+| **Under-Load `sleep(50)` [20 TPS] max** | +0.11 ms | +0.09 ms | **+0.04 ms** | **+0.04 ms** | **2.75× lower** |
+| **Under-Load `parkNanos(4.16ms)` [240 Hz] max** | +0.11 ms | +2.02 ms | **+0.03 ms** | **+0.03 ms** | **67× lower GenZGC tail** |
+
+### 7.3 Real PaperMC 1.21.4 Heavy 1,024-Chunk Server (`c3d-standard-8`, 4 GB & 8 GB Heaps)
+
+Deterministic PaperMC 1.21.4 world (`seed=424242`, 1,024 forceloaded chunks across 4 quadrants, 320 entities + continuous per-tick NBT/particle/teleport datapack load), measured via `-Xlog:gc*` over 600 steady-state ticks following warmup:
+
+| Heap | JVM Configuration | Boot | GC Pauses | Avg Pause | p99 Pause | Max Pause | vs Temurin G1 Max |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **4 GB** | Temurin 21 G1GC | 8.32 s | 29 | 13.683 ms | 106.875 ms | 106.875 ms | baseline |
+| **4 GB** | **Stratum G1GC (`StratumProfile=server`)** | 8.36 s | 25 | **10.478 ms** | **69.682 ms** | **69.682 ms** | **-34.8% max (-23.4% avg)** |
+| **4 GB** | Temurin 21 GenZGC | 9.26 s | 55 | 0.009 ms | 0.014 ms | 0.014 ms | -99.99% |
+| **4 GB** | **Stratum GenZGC (`StratumProfile=server`)** | 10.06 s | 64 | **0.009 ms** | **0.014 ms** | **0.014 ms** | **-99.99% (14 µs max)** |
+| **8 GB** | Temurin 21 G1GC | 8.43 s | 25 | 22.608 ms | 194.475 ms | 194.475 ms | baseline |
+| **8 GB** | **Stratum G1GC (`StratumProfile=server`)** | 8.44 s | 21 | **9.459 ms** | **46.313 ms** | **46.313 ms** | **-76.2% max (-58.2% avg, <50 ms tick!)** |
+| **8 GB** | Temurin 21 GenZGC | 10.42 s | 39 | 0.009 ms | 0.013 ms | 0.013 ms | -99.99% |
+| **8 GB** | **Stratum GenZGC (`StratumProfile=server`)** | 11.50 s | 44 | **0.010 ms** | **0.014 ms** | **0.014 ms** | **-99.99% (14 µs max)** |
+
+> **Key Cloud Finding:** At 8 GB heap on dedicated Zen 4 silicon, stock Temurin 21 G1GC spikes to **194.5 ms** (nearly 4 dropped 20-TPS ticks), while Stratum VM G1GC (`-XX:StratumProfile=server -XX:+UseG1GC`) cuts average GC pause by **58.2%** and caps max pause at **46.3 ms** (staying strictly inside the 50 ms single-tick budget). With `-XX:+UseZGC`, Stratum VM holds worst-case STW pauses at **0.014 ms (14 µs)**.
+
+---
+
+## 8. Tier A Feature Verification & Microbenchmarks (Windows 11 + Linux x64)
+
+Measured on AMD Ryzen 7 5700X (8C/16T, AVX2):
+
+| Track | Test / Benchmark | Baseline (Temurin 21 / Pre-Tier A) | Stratum VM (Tier A) | Improvement / Result |
+| :--- | :--- | ---: | ---: | :--- |
+| **A1** | **500-Entry Mod JAR `1T readAllBytes()`** (`ZipFile` one-shot `libdeflate`) | 794.5 MB/s (pre-A1) | **1,403.5 MB/s** (Lin) / **1,272.8 MB/s** (Win) | **1.77× faster**; 8/8 close-race & ZIP64 tests PASS |
+| **A1** | **500-Entry Mod JAR `16T readAllBytes()`** | 747.1 MB/s (pre-A1) | **1,680.5 MB/s** (Win, 1.32×) / **1,155.5 MB/s** (Lin) | **1.55× – 2.25× faster** (0 `Inflater`/GCLocker pins) |
+| **A2** | **GenZGC JDK 23u Backports** (`JDK-8330000` / `8329998` / `8322692` / `8330626` / `8339648`) | 6,589.5 MB/s (Win 4KB TypeArray) | **6,896.2 MB/s** (Win) / **5,023.0 MB/s** (Lin) | **+4.7%** 4 KB alloc; 100% zero-init & commit/uncommit PASS |
+| **A3** | **Windows `WaitOnAddress` WaitBarrier** (16T 2s Safepoint Storm) | `striped semaphore`: **3,026.9 µs p99**, 13.97M loops | **`WaitOnAddress`: 1,510.1 µs p99**, **24.55M loops** | **-50.1% p99 tail (2.00×), +75.7% mutator work** |
+| **A3** | **`ObjectMonitor::TrySpin` SMT Backoff** (16T 4-lock contention, Win) | 32.77 M ops/s (146.5 ms) | **49.69 M ops/s (96.6 ms)** | **+51.6% throughput**, 0 lost wakeups |
+| **A3** | **AVX2 `OptimizeFill` Default ON** (`Arrays.fill` `short[64]` / `int[64]` / `byte[4096]`) | 7.95 / 14.97 / 17.6 GB/s | **32.39 / 51.48 / 121.3 GB/s** | **3.4× – 6.9× faster** (371 sizes / 12,793 sentinel checks PASS) |
+| **A4** | **HotSpot LTO & 2-Stage Minecraft PGO Pipeline** | N/A | `--lto` / `--pgo` / `--pgo-paper-jar` + SemVer CI | Verified on GCC & MSVC flag pipelines (`bash -n`, YAML) |

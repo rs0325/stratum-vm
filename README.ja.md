@@ -25,6 +25,12 @@
 | **16 スレッド MC Tick 模擬**（4-Way 多態＋`ReduceAllocationMerges`＋`atan2`＋AVX2 可変シフト） | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× 高速化・ヒープ割当 -62.5%** |
 | **16 スレッド `DirectByteBuffer` オフヒープ確保**（`@Contended`＋遅延 `calloc`） | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54×〜4.42× 高速化** |
 | **CPU 飽和負荷下 144Hz / 240Hz `parkNanos` ジッタ**（Windows 11） | 平均 +8.25 / +11.19 ms | **平均 +0.18 / +0.33 ms** | **フレーム遅延 34×〜46× 低減** |
+| **GCP 隔離 Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1 最大停止** | 194.5 ms（平均 22.6 ms） | **46.3 ms（平均 9.5 ms）** | **最大停止 -76.2%（50 ms 予算内！）** |
+| **GCP 隔離 Zen 4 8T チャンク圧縮 / AES-CFB8 復号** | 48.0 / 314.9 MB/s | **323.1 / 2,465.8 MB/s** | **チャンク 6.72× / AES 復号 7.83×** |
+| **500 エントリ Mod JAR 読込**（`ZipFile` 一括 `libdeflate`） | 794.5 MB/s (1T) / 747.1 (16T) | **1,403.5 MB/s (1T) / 1,680.5 (16T)** | **1T 1.77× / 16T 2.25× 高速化** |
+| **Windows `WaitOnAddress` セーフポイント嵐 p99 / 処理量** | 3,026.9 µs / 13.97M loops | **1,510.1 µs / 24.55M loops** | **p99 遅延 -50.1%、処理量 +75.7%** |
+| **16 スレッド競合 `ObjectMonitor`（`TrySpin` SMT バックオフ）** | 32.77 M ops/s | **49.69 M ops/s** | **競合スループット +51.6%** |
+| **AVX2 `Arrays.fill`（`OptimizeFill=true` 既定有効化）** | 7.95〜17.6 GB/s | **32.4〜121.3 GB/s** | **3.4×〜6.9× 高速化** |
 | **G1 JNI Critical ピン留め耐性（`-Xmx256m`）**（JEP 423） | **OOM 墜落**（`GCLocker` 21〜66 回） | **100% 完走（`GCLocker` 0 回）** | **`GCLocker` 起因 OOM を根絶** |
 | **`-XX:+DisableExplicitGC` Direct メモリ回収**（上限 32m で 160m 確保） | **OOM 墜落**（`exit 1`） | **100% 完走**（Win 9 ms / Lin 85 ms） | **Direct OOM 墜落を防止** |
 
@@ -78,17 +84,17 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **3〜4 Way 多態インライン化＋`ciMethod*` 重複排除:** `TypeProfileWidth` のデフォルトを `2` → `4` へ引き上げ、同一 `ciMethod*` を継承する複数 `Klass*` を統合（`Block` / `BlockState` / `Entity` 階層でのメガモーフィック化を回避）。
 - **SuperWord AVX2 可変ベクタシフト:** チャンクの `PalettedContainer` / `SimpleBitStorage` ビットアンパック等で使われる可変シフトループ（`vpsllvd`/`vpsrlvd`/`vpsravd`）を自動ベクトル化。
 - **x86_64 メガモーフィック Itable 探索の 2× アンロール:** `macroAssembler_x86.cpp` の `L_scan_holder` ループを 2× アンロール（スロット 1 アクセス前の NULL 番兵チェックと `vtableStubs` サイズ予算を厳守）。
-- **AMD Zen 4/5 AVX-512 閾値 0:** EVEX 対応 AMD CPU で `avx3_threshold() = 0` を設定（Intel Sapphire Rapids+ と同等化）。
+- **AMD Zen 4/5 AVX-512 閾値 0＆AVX2 `OptimizeFill` 既定有効化:** EVEX 対応 AMD CPU で `avx3_threshold() = 0` を設定し、さらに AVX2 以上（`UseAVX >= 2 && UseUnalignedLoadStores`）で `-XX:+OptimizeFill` を既定有効化。チャンク光量・パレット初期化等の `Arrays.fill` を **3.4×〜6.9× 高速化**。
 
 ### 2. ガベージコレクション＆ロック
 - **JEP 423: G1 Region Pinning（OpenJDK 23u バックポート）:** `JDK-8318706`、スレッド別キャッシュ `JDK-8322484`（`G1RegionPinCache`）、`JDK-8323610` / `8329528` / `8325857` を移植。LWJGL / OpenGL / Netty / 大型 `Deflater` の JNI クリティカル配列（`GetPrimitiveArrayCritical`）でヒープ全体を止める `GCLocker` ストールと OOM を撤廃。
 - **G1 Mutator Refinement 緩和（`StratumProfile` 有効時）:** ゲーム Tick / レンダースレッドが同期カード Refinement に乗っ取られるのを防ぐため、mutator 閾値を 4× 緊急上限へ緩和しつつ並行 Refinement スレッドを即座に起床。
-- **Recursive Lightweight Locking（`-XX:LockingMode=2`、既定 ON）:** OpenJDK 23u（`JDK-8319797`, `8319799`, `8315880`, `8329757`, `8323724`）をバックポート。再帰 `synchronized` やロック中 `System.identityHashCode` での重い `ObjectMonitor` インフレートを回避（ロック中 `identityHashCode` **3.04× 高速化**）。
-- **Generational ZGC デフォルト化＆バグ修正:** `-XX:+ZGenerational` を既定 `true` にし、`zDirector.cpp` の `0.0, 0.0` ハードコード不具合および `ZCollectedHeap::max_tlab_size()` の単位不整合を修正。
+- **Recursive Lightweight Locking（`-XX:LockingMode=2`、既定 ON）＆`TrySpin` SMT バックオフ:** OpenJDK 23u（`JDK-8319797`, `8319799`, `8315880`, `8329757`, `8323724`）のバックポートに加え、`ObjectMonitor::TrySpin` の `SpinPause()` を 4 反復ごとに実行して SMT 兄弟スレッドのパイプライン飢餓を解消（競合 4-lock スループット **+51.6%**、ロック中 `identityHashCode` **3.04× 高速化**）。
+- **Generational ZGC デフォルト化＆JDK 23u バックポート:** `-XX:+ZGenerational` を既定 `true` とし、`JDK-8330000` / `JDK-8329998`（プリミティブ配列ゼロ初期化高速化）、`JDK-8322692`（ZGC バリアループの C2 アンロール許可）、`JDK-8330626` / `8339648` / `8332717` および `zDirector.cpp` 修正を統合。
 - **`UseSystemMemoryBarrier=true` 既定有効化:** Linux (`membarrier`) / Windows (`FlushProcessWriteBuffers`) の非対称セーフポイントバリアを有効化し、毎回の JNI 遷移に入る `lock addl` フェンスを除去。
 
 ### 3. 圧縮・暗号化・NBT・NIO・数学
-- **`libzip` SIMD エンジン（`zlib-ng` 2.3.3＋`libdeflate` v1.27）:** `OPTIMIZATION := HIGHEST` でビルドし、AVX2 / AVX-512 実行時ディスパッチ・一括パケット/チャンク用の `libdeflate` ワンショット高速パス・`<= 128 KB` 配列のスタック/再利用スクラッチコピー（G1 ピン留め回避）を実装。`libjli` / `libsplashscreen` 用の既存 `libzip/zlib` は無変更で維持。
+- **`libzip` SIMD エンジン（`zlib-ng` 2.3.3＋`libdeflate` v1.27）＆`ZipFile` ワンショット展開:** `OPTIMIZATION := HIGHEST` で AVX2 / AVX-512 実行時ディスパッチを有効化し、`<= 256 KB` の JAR/ZIP エントリをロックフリー 32 スロット `libdeflate` プールで一括展開（Mod JAR 読込 **1.77×〜2.25× 高速化**、`Inflater` / GCLocker ピン留めゼロ）。`libjli` / `libsplashscreen` 用の既存 `libzip/zlib` は無変更で維持。
 - **x86_64 AES-NI 8-Way パイプライン `AES/CFB8/NoPadding` C2 Intrinsic:** Minecraft オンラインモードの Netty パケット暗号化（~1.8×）および復号（**~11〜16×**）を高速化。
 - **NBT `DataInputStream.readUTF` / `DataOutputStream.writeUTF` 高速化:** Modified UTF-8 仕様と `String` 不変性を完全維持した SIMD/SWAR Latin1 高速パス。
 - **DirectByteBuffer 刷新（`Bits.java`, `DirectByteBuffer`, `unsafe.cpp`）:**
@@ -98,8 +104,8 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **C2 自動インライン化対応 Estrin `Math.atan2`:** デフォルト `FreqInlineSize=325` 未満に収まる単一除算・12 項 Estrin ミニマックス版を `Math.java` に実装（`StrictMath.atan2` 比 **1.35〜1.38× 高速化**、2 ULP 仕様準拠・半単調性検証済・非 FMA 環境でも劣化なし）。
 
 ### 4. Windows / Linux OS レイヤ
-- **Windows 高分解能タイマー＆`PlatformParker` 刷新:** `ForceTimeHighResolution` 初期化タイミング修正（`DllMain` → `os::init_2()`）、`HighResolutionInterval` の `StackObj` 化と `Thread.sleep(50)` を壊す `ms % 10` バグ修正、3 状態アトミックユーザー空間 `PlatformParker` 高速パス＋遅延 0.5 ms `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`、`os::javaTimeNanos()` 10 MHz 整数 QPC 高速パス、Windows 11 EcoQoS 無効化（`-XX:+DisableWindowsEcoQoS` 既定 `true`）、Win11 / Server 2022+ での `UseAllWindowsProcessorGroups` 自動有効化。
-- **Linux エルゴノミクス:** `StratumProfile` 有効時に `TimerSlack=1000` (1 µs) へ精密化、非 ZGC サーバーで警告なしの `UseTransparentHugePages` 要求、大型 Modpack 向けにカスタム ClassLoader 辞書サイズを `107` → `2048` へ拡張。
+- **Windows ネイティブ `WaitOnAddress` `WaitBarrier`・高分解能タイマー＆`PlatformParker`:** 従来のストライプセマフォをカーネルハンドル不要の `WaitOnAddress` / `WakeByAddressAll` へ置換（セーフポイント p99 遅延 **-50.1%**、Mutator 仕事量 **+75.7%**）。`ForceTimeHighResolution` 初期化修正、`HighResolutionInterval` の `ms % 10` バグ修正、3 状態アトミック `PlatformParker`＋0.5 ms 高分解能タイマー、10 MHz 整数 QPC、`DisableWindowsEcoQoS`、`UseAllWindowsProcessorGroups` を統合。
+- **Hybrid P コア / E コア GC エルゴノミクス＆Linux 調整:** Windows (`GetSystemCpuSetInformation`) および Linux 5.18+ (`/sys/devices/cpu_core/cpus`) で P コア数を自動検出し、`StratumProfile` 有効時の `ParallelGCThreads` を P コア基準でサイジング。Linux `TimerSlack=1000` (1 µs)、非 ZGC サーバー向けサイレント THP、カスタム ClassLoader 辞書 `2048` 化も搭載。
 
 ---
 
@@ -117,6 +123,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | `-XX:+UseSystemMemoryBarrier` | `true` | `false` | Linux / Win | OS 支援の非対称セーフポイントバリアを有効化 |
 | `-XX:+ZGenerational` | `true` | `false` | 全 OS | `-XX:+UseZGC` 指定時に Generational ZGC を自動選択 |
 | `-XX:+DisableWindowsEcoQoS` | `true` | *(新規)* | Windows | Windows 11 EcoQoS による E コアスロットリングを無効化 |
+| `-XX:+OptimizeFill` | `true` *(AVX2+)* | `false` *(AVX-512 未満)* | x86_64 (C2) | AVX-512 なしの AVX2 CPU でも `Arrays.fill` 最適化を有効化 |
 | `-XX:+UseAllWindowsProcessorGroups` | `true` *(Win11+ 自動)* | `false` | Windows | 64 論理 CPU 超のマルチプロセッサグループを利用 |
 
 ### `-XX:StratumProfile` エルゴノミクス設定表
@@ -174,10 +181,27 @@ bash scripts/build-linux.sh
 
 出力: `build/linux-x86_64-server-release/images/jdk/` および `dist/stratum-vm-<version>-linux-x64.tar.gz`（+ `.sha256`）
 
-### 同梱ベンチマークの実行
+### オプション: HotSpot LTO＆2 段階 Minecraft PGO ビルド
+
+両プラットフォームのビルドスクリプトは、オプトインの HotSpot LTO（`--lto`）および [scripts/pgo-train.sh](scripts/pgo-train.sh) による 2 段階 PGO（`--pgo`）に対応しています：
 
 ```bash
+# Linux x64: LTO + 2 段階 GCC PGO（Paper JAR を使ったトレーニングも可）
+bash scripts/build-linux.sh --lto --pgo --pgo-paper-jar /path/to/paper-1.21.4.jar
+
+# Windows x64: MSVC WPO/LTCG または 2 段階 MSVC PGO
+bash scripts/build-windows.sh --lto
+bash scripts/build-windows.sh --pgo
+```
+
+### 同梱ベンチマークの実行（ローカル＆Google Cloud 隔離環境）
+
+```bash
+# ローカルベンチマーク
 javac benchmarks/StratumBench.java benchmarks/HighLoadStressBench.java
 java -XX:StratumProfile=server -cp benchmarks StratumBench
 java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoadStressBench
+
+# Google Cloud 使い捨て隔離 VM でのクリーンベンチマーク（完了後に VM を自動削除）
+bash scripts/gcp-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --suite all --heaps "4G 8G"
 ```

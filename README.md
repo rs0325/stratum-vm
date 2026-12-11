@@ -25,6 +25,12 @@ Measured on **AMD Ryzen 7 5700X (8C/16T)** across **Windows 11 x64** (vs Eclipse
 | **16T MC Tick Sim** (4-Way Poly + `ReduceAllocationMerges` + `atan2` + AVX2 VarShift) | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× faster, -62.5% alloc** |
 | **16T `DirectByteBuffer` Off-Heap Churn** (`@Contended` + lazy `calloc`) | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54× – 4.42× faster** |
 | **144 Hz / 240 Hz `parkNanos` Under CPU Load** (Windows 11) | +8.25 / +11.19 ms avg | **+0.18 / +0.33 ms avg** | **34× – 46× lower frame jitter** |
+| **Isolated GCP Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1 Max Pause** | 194.5 ms (22.6 ms avg) | **46.3 ms (9.5 ms avg)** | **-76.2% max pause (<50 ms tick!)** |
+| **Isolated GCP Zen 4 8T Anvil Chunk / AES-CFB8 Decrypt** | 48.0 / 314.9 MB/s | **323.1 / 2,465.8 MB/s** | **6.72× Chunk / 7.83× AES Dec** |
+| **500-Entry Mod JAR Loading** (One-shot `libdeflate` `ZipFile`) | 794.5 MB/s (1T) / 747.1 (16T) | **1,403.5 MB/s (1T) / 1,680.5 (16T)** | **1.77× 1T / 2.25× 16T** |
+| **Windows `WaitOnAddress` Safepoint Storm p99 / Mutator Work** | 3,026.9 µs / 13.97M loops | **1,510.1 µs / 24.55M loops** | **-50.1% p99 tail, +75.7% work** |
+| **16T Contended `ObjectMonitor` (`TrySpin` SMT Backoff, Win)** | 32.77 M ops/s | **49.69 M ops/s** | **+51.6% contended throughput** |
+| **AVX2 `Arrays.fill` (`OptimizeFill=true` default)** | 7.95–17.6 GB/s | **32.4–121.3 GB/s** | **3.4× – 6.9× faster chunk clears** |
 | **G1 JNI Critical Pinning Torture (`-Xmx256m`)** (JEP 423) | **OOM crash** (21–66 `GCLocker` GCs) | **100% PASS (`0` `GCLocker` GCs)** | **Eliminates GCLocker OOMs** |
 | **`-XX:+DisableExplicitGC` Direct Memory Reclaim** (`32m` limit, `160m` alloc) | **OOM crash** (`exit 1`) | **100% PASS** (`9 ms` Win / `85 ms` Lin) | **Prevents spurious Direct OOMs** |
 
@@ -78,17 +84,17 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **3–4 Way Polymorphic Inlining with `ciMethod*` Deduplication:** Raises `TypeProfileWidth` default `2` → `4` and deduplicates multiple receiver `Klass*` types that resolve to the same `ciMethod*` (preventing megamorphic collapse in `Block` / `BlockState` / `Entity` hierarchies).
 - **SuperWord AVX2 Variable Vector Shifts:** Auto-vectorizes variable-shift loops (`vpsllvd`/`vpsrlvd`/`vpsravd`) used by chunk `PalettedContainer` / `SimpleBitStorage` bit packing.
 - **x86_64 2× Unrolled Megamorphic Itable Scan:** Unrolls `L_scan_holder` in `macroAssembler_x86.cpp` with safe null-sentinel checks before touching slot 1.
-- **AMD Zen 4/5 AVX-512 Threshold:** Sets `avx3_threshold() = 0` on AMD EVEX CPUs (matching Intel Sapphire Rapids+).
+- **AMD Zen 4/5 AVX-512 Threshold & AVX2 `OptimizeFill`:** Sets `avx3_threshold() = 0` on AMD EVEX CPUs (matching Intel Sapphire Rapids+) and enables `-XX:+OptimizeFill` by default on AVX2+ CPUs (`UseAVX >= 2 && UseUnalignedLoadStores`), accelerating `Arrays.fill` chunk lighting/palette clears by **3.4×–6.9×**.
 
 ### 2. Garbage Collection & Locking
 - **JEP 423: Region Pinning for G1 (backported from JDK 23u):** Includes `JDK-8318706`, `JDK-8322484` per-thread `G1RegionPinCache`, `JDK-8323610`, `JDK-8329528`, and `JDK-8325857`. Eliminates global `GCLocker` stalls and OOMs during JNI critical sections (LWJGL/OpenGL, Netty, large `Deflater` buffers).
 - **G1 Mutator Refinement Relief (`StratumProfile` active):** Raises synchronous mutator card-refinement threshold to a 4× emergency ceiling while eagerly waking concurrent refinement threads, keeping game tick/render threads free of refinement stalls.
-- **Recursive Lightweight Locking (`-XX:LockingMode=2`, default ON):** Backported from JDK 23u (`JDK-8319797`, `JDK-8319799`, `JDK-8315880`, `JDK-8329757`, `JDK-8323724`). Avoids `ObjectMonitor` inflation on recursive locks and locked `System.identityHashCode` (**3.04× faster**).
-- **Generational ZGC Default & Fixes:** `-XX:+ZGenerational` defaults to `true`, with fixes for `zDirector.cpp` hardcoded `0.0, 0.0` timing rules and `ZCollectedHeap::max_tlab_size()` unit conversion.
+- **Recursive Lightweight Locking (`-XX:LockingMode=2`, default ON) & `TrySpin` SMT Backoff:** Backported from JDK 23u (`JDK-8319797`, `JDK-8319799`, `JDK-8315880`, `JDK-8329757`, `JDK-8323724`) plus `SpinPause()` every 4 iterations inside `ObjectMonitor::TrySpin` (+51.6% contended 4-lock throughput, 3.04× faster locked `System.identityHashCode`).
+- **Generational ZGC Default & JDK 23u Backports:** `-XX:+ZGenerational` defaults to `true`, with backports of `JDK-8330000` / `JDK-8329998` (fast non-segmented `TypeArray` zeroing), `JDK-8322692` (C2 unrolling/peeling over ZGC barrier loops), `JDK-8330626` / `JDK-8339648` / `JDK-8332717` (ZGC memory/heuristic stability), plus `zDirector.cpp` timing fixes.
 - **`UseSystemMemoryBarrier=true` by default:** Enables OS-assisted asymmetric safepoint barriers (`membarrier` on Linux, `FlushProcessWriteBuffers` on Windows) to remove `lock addl` fencing on every JNI transition.
 
 ### 3. Compression, Cryptography, NBT, NIO & Math
-- **`libzip` SIMD Engine (`zlib-ng` 2.3.3 + `libdeflate` v1.27):** Compiled at `OPTIMIZATION := HIGHEST` with AVX2/AVX-512 runtime dispatch, one-shot `libdeflate` fast path for whole-buffer packets/chunks, and `<= 128 KB` stack/reusable scratch copies avoiding JNI critical pinning. Stock `libzip/zlib` is preserved for `libjli` / `libsplashscreen`.
+- **`libzip` SIMD Engine (`zlib-ng` 2.3.3 + `libdeflate` v1.27) & `ZipFile` One-Shot Fast Path:** Compiled at `OPTIMIZATION := HIGHEST` with AVX2/AVX-512 runtime dispatch, lock-free 32-slot `libdeflate` pool for `ZipFile.getInputStream` entries `<= 256 KB` (**1.77×–2.25× faster** Mod JAR reading with zero `Inflater`/GCLocker pinning), and preserved stock `libzip/zlib` for `libjli` / `libsplashscreen`.
 - **x86_64 AES-NI 8-Way Pipelined `AES/CFB8/NoPadding` C2 Intrinsic:** Accelerates Minecraft online-mode Netty packet encryption (~1.8×) and decryption (**~11–16×**).
 - **NBT `DataInputStream.readUTF` / `DataOutputStream.writeUTF`:** SIMD/SWAR Latin1 fast paths preserving full Modified UTF-8 semantics and `String` immutability.
 - **DirectByteBuffer Overhaul (`Bits.java`, `DirectByteBuffer`, `unsafe.cpp`):**
@@ -98,8 +104,8 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **Inlinable Estrin `Math.atan2`:** Compact (`< 325`-byte) single-division 12-term Estrin minimax implementation in `Math.java` that C2 inlines automatically at default `FreqInlineSize` (**1.35–1.38× faster** than `StrictMath.atan2`, ≤ 2 ULP & semi-monotonic, no FMA fallback cliff).
 
 ### 4. Windows & Linux OS Layer
-- **Windows High-Resolution Timers & `PlatformParker`:** Fixes `ForceTimeHighResolution` (`DllMain` → `os::init_2()`), fixes `HighResolutionInterval` (`StackObj`, removes `ms % 10` skip bug breaking `Thread.sleep(50)`), adds 3-state atomic user-space `PlatformParker` fast path + lazy 0.5 ms `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, 10 MHz integer QPC fast path in `os::javaTimeNanos()`, `-XX:+DisableWindowsEcoQoS` (default `true`), and ergonomic `UseAllWindowsProcessorGroups` on Win11 / Server 2022+.
-- **Linux Ergonomics:** Tightens `TimerSlack=1000` (1 µs) under `StratumProfile`, enables silent ergonomic `UseTransparentHugePages` on non-ZGC server heaps, and scales custom ClassLoader dictionaries (`107` → `2048`) for heavy modpacks.
+- **Windows Native `WaitOnAddress` `WaitBarrier`, High-Resolution Timers & `PlatformParker`:** Replaces striped kernel semaphores with zero-handle `WaitOnAddress` / `WakeByAddressAll` (`-50.1%` safepoint p99 tail, `+75.7%` mutator throughput), fixes `ForceTimeHighResolution` (`DllMain` → `os::init_2()`), fixes `HighResolutionInterval` (`ms % 10` skip bug), adds 3-state atomic `PlatformParker` + lazy 0.5 ms `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, 10 MHz integer QPC `javaTimeNanos()`, `-XX:+DisableWindowsEcoQoS`, and `UseAllWindowsProcessorGroups`.
+- **Hybrid P-Core / E-Core GC Ergonomics & Linux Tuning:** Detects P-core counts via `GetSystemCpuSetInformation` (Windows) and `/sys/devices/cpu_core/cpus` (Linux 5.18+) to size `ParallelGCThreads` to performance cores under `StratumProfile`, tightens Linux `TimerSlack=1000` (1 µs), enables silent ergonomic THP on non-ZGC server heaps, and scales custom ClassLoader dictionaries (`107` → `2048`).
 
 ---
 
@@ -117,6 +123,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | `-XX:+UseSystemMemoryBarrier` | `true` | `false` | Linux / Win | OS-assisted asymmetric safepoint barriers when supported. |
 | `-XX:+ZGenerational` | `true` | `false` | All | Selects Generational ZGC automatically with `-XX:+UseZGC`. |
 | `-XX:+DisableWindowsEcoQoS` | `true` | *(new)* | Windows | Opts JVM out of Windows 11 EcoQoS E-core throttling. |
+| `-XX:+OptimizeFill` | `true` *(AVX2+)* | `false` *(pre-AVX512)* | x86_64 (C2) | Enables AVX2 `Arrays.fill` intrinsics without requiring AVX-512. |
 | `-XX:+UseAllWindowsProcessorGroups` | `true` *(ergo Win11+)* | `false` | Windows | Enables scheduling across >64 logical CPUs. |
 
 ### `-XX:StratumProfile` Ergonomic Matrix
@@ -174,10 +181,27 @@ bash scripts/build-linux.sh
 
 Outputs `build/linux-x86_64-server-release/images/jdk/` and `dist/stratum-vm-<version>-linux-x64.tar.gz` (+ `.sha256`).
 
-### Running the Included Benchmarks
+### Optional HotSpot LTO & 2-Stage Minecraft PGO Builds
+
+Both build scripts support opt-in HotSpot Link-Time Optimization (`--lto`) and 2-stage Profile-Guided Optimization (`--pgo`, driven by [scripts/pgo-train.sh](scripts/pgo-train.sh)):
 
 ```bash
+# Linux x64 with LTO + 2-stage GCC PGO (optionally include a Paper jar)
+bash scripts/build-linux.sh --lto --pgo --pgo-paper-jar /path/to/paper-1.21.4.jar
+
+# Windows x64 with MSVC WPO/LTCG or 2-stage MSVC PGO
+bash scripts/build-windows.sh --lto
+bash scripts/build-windows.sh --pgo
+```
+
+### Running the Included Benchmarks (Local & Isolated Google Cloud)
+
+```bash
+# Local benchmarks
 javac benchmarks/StratumBench.java benchmarks/HighLoadStressBench.java
 java -XX:StratumProfile=server -cp benchmarks StratumBench
 java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoadStressBench
+
+# Noise-free isolated Google Cloud benchmark (ephemeral VM auto-deleted on exit)
+bash scripts/gcp-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --suite all --heaps "4G 8G"
 ```
