@@ -251,6 +251,12 @@
           "Regions with live bytes exceeding this will not be collected.")  \
           range(0, 100)                                                     \
                                                                             \
+  product(uintx, G1RetainRegionLiveThresholdPercent, 85, EXPERIMENTAL,      \
+          "Threshold for evacuation failed regions to be considered for "   \
+          "inclusion in the collection set candidates. "                    \
+          "Regions with live bytes exceeding this will not be retained.")   \
+          range(0, 100)                                                     \
+                                                                            \
   product(uintx, G1HeapWastePercent, 5,                                     \
           "Amount of space, expressed as a percentage of the heap size, "   \
           "that G1 is willing not to collect to avoid expensive GCs.")      \
@@ -317,6 +323,10 @@
           "The number of chunks assigned per worker thread for "            \
           "retained region restore purposes.")                              \
           range(1, 256)                                                     \
+                                                                            \
+  product(uint, G1NumCollectionsKeepPinned, 8, DIAGNOSTIC,                  \
+          "After how many GCs a region has been found pinned G1 should "    \
+          "give up reclaiming it.")                                         \
                                                                             \
   product(uint, G1NumCardsCostSampleThreshold, 1000, DIAGNOSTIC,            \
           "Threshold for the number of cards when reporting card cost "     \

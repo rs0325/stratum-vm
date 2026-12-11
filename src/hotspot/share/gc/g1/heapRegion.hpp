@@ -260,6 +260,9 @@ private:
   // NUMA node.
   uint _node_index;
 
+  // Number of objects in this region that are currently pinned.
+  volatile size_t _pinned_object_count;
+
   void report_region_type_change(G1HeapRegionTraceType::Type to);
 
   template <class Closure, bool in_gc_pause>
@@ -302,6 +305,10 @@ public:
 
   static int    LogOfHRGrainBytes;
   static int    LogCardsPerRegion;
+
+  // Atomically adjust the pinned object count by the given value. Value must not
+  // be zero.
+  inline void add_pinned_object_count(size_t value);
 
   static size_t GrainBytes;
   static size_t GrainWords;
@@ -408,6 +415,9 @@ public:
 
   bool is_old_or_humongous() const { return _type.is_old_or_humongous(); }
 
+  size_t pinned_count() const { return Atomic::load(&_pinned_object_count); }
+  bool has_pinned_objects() const { return pinned_count() > 0; }
+
   void set_free();
 
   void set_eden();
@@ -495,7 +505,7 @@ public:
 
   // Notify the region that an evacuation failure occurred for an object within this
   // region.
-  void note_evacuation_failure(bool during_concurrent_start);
+  void note_evacuation_failure();
 
   // Notify the region that we have partially finished processing self-forwarded
   // objects during evacuation failure handling.
@@ -541,7 +551,7 @@ public:
   }
 
   // Update the region state after a failed evacuation.
-  void handle_evacuation_failure();
+  void handle_evacuation_failure(bool retain);
 
   // Iterate over the objects overlapping the given memory region, applying cl
   // to all references in the region.  This is a helper for

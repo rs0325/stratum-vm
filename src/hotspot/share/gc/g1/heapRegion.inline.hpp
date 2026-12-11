@@ -301,8 +301,8 @@ inline void HeapRegion::reset_parsable_bottom() {
 }
 
 inline void HeapRegion::note_start_of_marking() {
-  assert(top_at_mark_start() == bottom(), "CA region's TAMS must always be at bottom");
-  if (is_old_or_humongous()) {
+  assert(top_at_mark_start() == bottom(), "Region's TAMS must always be at bottom");
+  if (is_old_or_humongous() && !is_collection_set_candidate() && !in_collection_set()) {
     set_top_at_mark_start(top());
   }
 }
@@ -566,6 +566,12 @@ inline void HeapRegion::record_surv_words_in_group(size_t words_survived) {
   assert(has_valid_age_in_surv_rate(), "pre-condition");
   int age_in_group = age_in_surv_rate_group();
   _surv_rate_group->record_surviving_words(age_in_group, words_survived);
+}
+
+inline void HeapRegion::add_pinned_object_count(size_t value) {
+  assert(value != 0, "wasted effort");
+  assert(!is_free(), "trying to pin free region %u, adding %zu", hrm_index(), value);
+  Atomic::add(&_pinned_object_count, value, memory_order_relaxed);
 }
 
 #endif // SHARE_GC_G1_HEAPREGION_INLINE_HPP

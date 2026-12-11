@@ -37,6 +37,7 @@
 #include "memory/iterator.hpp"
 #include "runtime/java.hpp"
 #include "runtime/mutexLocker.hpp"
+#include "runtime/stratumProfile.hpp"
 #include "utilities/debug.hpp"
 #include "utilities/globalDefinitions.hpp"
 #include <math.h>
@@ -161,6 +162,17 @@ uint64_t G1ConcurrentRefine::adjust_threads_period_ms() const {
 static size_t minimum_pending_cards_target() {
   // One buffer per thread.
   return ParallelGCThreads * G1UpdateBufferSize;
+}
+
+// When a Stratum profile is active, avoid hijacking latency-sensitive mutator
+// threads (e.g. render/tick loops) for synchronous card refinement unless dirty
+// cards grow past a generous 4x emergency safety ceiling.
+static size_t stratum_emergency_mutator_threshold(size_t target) {
+  const size_t multiplier = 4;
+  if (target > SIZE_MAX / multiplier) {
+    return SIZE_MAX;
+  }
+  return target * multiplier;
 }
 
 G1ConcurrentRefine::G1ConcurrentRefine(G1Policy* policy) :
@@ -365,20 +377,44 @@ void G1ConcurrentRefine::adjust_threads_wanted(size_t available_bytes) {
                          num_cards,
                          _pending_cards_target);
   uint new_wanted = _threads_needed.threads_needed();
+  const bool stratum_active = StratumProfileConfig::is_active();
   if (new_wanted > _thread_control.max_num_threads()) {
     // If running all the threads can't reach goal, turn on refinement by
     // mutator threads.  Using target as the threshold may be stronger
     // than required, but will do the most to get us under goal, and we'll
     // reevaluate with the next adjustment.
-    mutator_threshold = _pending_cards_target;
+    // Under a Stratum profile, raise the mutator threshold to the emergency
+    // ceiling so render/tick threads are not synchronously stalled while
+    // all concurrent refinement threads work through the backlog.
+    mutator_threshold = stratum_active
+      ? stratum_emergency_mutator_threshold(_pending_cards_target)
+      : _pending_cards_target;
     new_wanted = _thread_control.max_num_threads();
   } else if (is_in_last_adjustment_period()) {
-    // If very little time remains until GC, enable mutator refinement.  If
-    // the target has been reached, this keeps the number of pending cards on
-    // target even if refinement threads deactivate in the meantime.  And if
-    // the target hasn't been reached, this prevents things from getting
-    // worse.
-    mutator_threshold = _pending_cards_target;
+    if (stratum_active) {
+      // Under a Stratum profile, avoid forcing mutator threads into synchronous
+      // card refinement during the last adjustment period before GC. Keep an
+      // emergency safety cap (4x target) and promptly wake concurrent refinement
+      // threads when dirty cards exceed the target.
+      mutator_threshold = stratum_emergency_mutator_threshold(_pending_cards_target);
+      if (num_cards > _pending_cards_target && _thread_control.max_num_threads() > 0) {
+        const size_t burst_threshold = (_pending_cards_target > SIZE_MAX / 2)
+          ? SIZE_MAX
+          : (_pending_cards_target * 2);
+        if (num_cards > burst_threshold) {
+          new_wanted = _thread_control.max_num_threads();
+        } else {
+          new_wanted = MAX2(new_wanted, 1u);
+        }
+      }
+    } else {
+      // If very little time remains until GC, enable mutator refinement.  If
+      // the target has been reached, this keeps the number of pending cards on
+      // target even if refinement threads deactivate in the meantime.  And if
+      // the target hasn't been reached, this prevents things from getting
+      // worse.
+      mutator_threshold = _pending_cards_target;
+    }
   }
   Atomic::store(&_threads_wanted, new_wanted);
   _dcqs.set_mutator_refinement_threshold(mutator_threshold);
@@ -395,7 +431,9 @@ void G1ConcurrentRefine::adjust_threads_wanted(size_t available_bytes) {
       // Failed to allocate and activate thread.  Stop trying to activate, and
       // instead use mutator threads to make up the gap.
       Atomic::store(&_threads_wanted, i);
-      _dcqs.set_mutator_refinement_threshold(_pending_cards_target);
+      _dcqs.set_mutator_refinement_threshold(
+        stratum_active ? stratum_emergency_mutator_threshold(_pending_cards_target)
+                       : _pending_cards_target);
       break;
     }
   }
@@ -412,7 +450,10 @@ void G1ConcurrentRefine::reduce_threads_wanted() {
     // the target has been reached, this keeps the number of pending cards on
     // target even as refinement threads deactivate in the meantime.
     if (is_in_last_adjustment_period()) {
-      _dcqs.set_mutator_refinement_threshold(_pending_cards_target);
+      _dcqs.set_mutator_refinement_threshold(
+        StratumProfileConfig::is_active()
+          ? stratum_emergency_mutator_threshold(_pending_cards_target)
+          : _pending_cards_target);
     }
   }
 }

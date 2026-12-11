@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012, 2019, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -22,40 +22,36 @@
  *
  */
 
-#ifndef SHARE_GC_G1_G1EVACFAILURE_HPP
-#define SHARE_GC_G1_G1EVACFAILURE_HPP
+#ifndef SHARE_GC_G1_G1REGIONPINCACHE_HPP
+#define SHARE_GC_G1_G1REGIONPINCACHE_HPP
 
-#include "gc/shared/workerThread.hpp"
+#include "gc/g1/heapRegion.hpp"
+#include "memory/allocation.hpp"
 #include "utilities/globalDefinitions.hpp"
-#include "utilities/bitMap.hpp"
 
-class G1CollectedHeap;
-class G1ConcurrentMark;
-class G1EvacFailureRegions;
+// Holds (caches) the pending pinned object count adjustment for the region
+// _region_idx on a per thread basis.
+// Keeping such a cache avoids the expensive atomic operations when updating the
+// pin count for the very common case that the application pins and unpins the
+// same object without any interleaving by a garbage collection or pinning/unpinning
+// to an object in another region.
+class G1RegionPinCache : public StackObj {
+  uint _region_idx;
+  size_t _count;
 
-// Task to fixup self-forwarding pointers within the objects installed as a result
-// of an evacuation failure.
-class G1RemoveSelfForwardsTask : public WorkerTask {
-  G1CollectedHeap* _g1h;
-  G1ConcurrentMark* _cm;
-
-  G1EvacFailureRegions* _evac_failure_regions;
-  CHeapBitMap _chunk_bitmap;
-
-  uint _num_chunks_per_region;
-  uint _num_evac_fail_regions;
-  size_t _chunk_size;
-
-  bool claim_chunk(uint chunk_idx) {
-    return _chunk_bitmap.par_set_bit(chunk_idx);
-  }
-
-  void process_chunk(uint worker_id, uint chunk_idx);
+  void flush_and_set(uint new_region_idx, size_t new_count);
 
 public:
-  explicit G1RemoveSelfForwardsTask(G1EvacFailureRegions* evac_failure_regions);
+  G1RegionPinCache() : _region_idx(G1_NO_HRM_INDEX), _count(0) { }
 
-  void work(uint worker_id);
+#ifdef ASSERT
+  size_t count() const { return _count; }
+#endif
+
+  void inc_count(uint region_idx);
+  void dec_count(uint region_idx);
+
+  void flush();
 };
 
-#endif // SHARE_GC_G1_G1EVACFAILURE_HPP
+#endif /* SHARE_GC_G1_G1REGIONPINCACHE_HPP */
