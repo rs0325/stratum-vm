@@ -589,6 +589,8 @@ private:
   Node* vector_opd(Node_List* p, int opd_idx);
   // Can code be generated for pack p?
   bool implemented(Node_List* p);
+  // Can a shift node pack use per-lane variable vector shifts (e.g. AVX2 vpsllvd/vpsrlvd/vpsravd/vpsllvq/vpsrlvq)?
+  bool supports_variable_vector_shift(Node* p0, uint vlen);
   // For pack p, are all operands and all uses (with in the block) vector?
   bool profitable(Node_List* p);
   // If a use of pack p is not a vector use, then replace the use with an extract operation.

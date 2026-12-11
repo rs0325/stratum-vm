@@ -24,6 +24,7 @@
 
 #include "precompiled.hpp"
 #include "ci/bcEscapeAnalyzer.hpp"
+#include "ci/ciCallProfile.hpp"
 #include "ci/ciCallSite.hpp"
 #include "ci/ciObjArray.hpp"
 #include "ci/ciMemberName.hpp"
@@ -810,13 +811,24 @@ CallGenerator* CallGenerator::for_vector_reboxing_late_inline(ciMethod* method, 
 }
 
 //------------------------PredictedCallGenerator------------------------------
-// Internal class which handles all out-of-line calls checking receiver type.
+// Internal class which handles all out-of-line calls checking receiver type(s).
 class PredictedCallGenerator : public CallGenerator {
-  ciKlass*       _predicted_receiver;
+  enum { MaxPredictedReceivers = ciCallProfile::MorphismLimit };
+
+  int            _num_receivers;
+  ciKlass*       _predicted_receivers[MaxPredictedReceivers];
+  float          _hit_probs[MaxPredictedReceivers];
   CallGenerator* _if_missed;
   CallGenerator* _if_hit;
-  float          _hit_prob;
   bool           _exact_check;
+
+  static float clamp_prob(float p) {
+    // The call profile data may predict the hit_prob as extreme as 0 or 1.
+    // Remove the extreme values from the range.
+    if (p > PROB_MAX) return PROB_MAX;
+    if (p < PROB_MIN) return PROB_MIN;
+    return p;
+  }
 
 public:
   PredictedCallGenerator(ciKlass* predicted_receiver,
@@ -825,16 +837,31 @@ public:
                          float hit_prob)
     : CallGenerator(if_missed->method())
   {
-    // The call profile data may predict the hit_prob as extreme as 0 or 1.
-    // Remove the extremes values from the range.
-    if (hit_prob > PROB_MAX)   hit_prob = PROB_MAX;
-    if (hit_prob < PROB_MIN)   hit_prob = PROB_MIN;
+    _num_receivers          = 1;
+    _predicted_receivers[0] = predicted_receiver;
+    _hit_probs[0]           = clamp_prob(hit_prob);
+    _if_missed              = if_missed;
+    _if_hit                 = if_hit;
+    _exact_check            = exact_check;
+  }
 
-    _predicted_receiver = predicted_receiver;
-    _if_missed          = if_missed;
-    _if_hit             = if_hit;
-    _hit_prob           = hit_prob;
-    _exact_check        = exact_check;
+  PredictedCallGenerator(ciKlass* const* predicted_receivers,
+                         const float* hit_probs,
+                         int num_receivers,
+                         CallGenerator* if_missed,
+                         CallGenerator* if_hit)
+    : CallGenerator(if_missed->method())
+  {
+    assert(num_receivers >= 1 && num_receivers <= MaxPredictedReceivers, "invalid receiver count");
+    _num_receivers = num_receivers;
+    for (int i = 0; i < num_receivers; i++) {
+      assert(predicted_receivers[i] != nullptr, "null receiver klass");
+      _predicted_receivers[i] = predicted_receivers[i];
+      _hit_probs[i]           = clamp_prob(hit_probs[i]);
+    }
+    _if_missed   = if_missed;
+    _if_hit      = if_hit;
+    _exact_check = true;
   }
 
   virtual bool      is_virtual()   const    { return true; }
@@ -853,6 +880,18 @@ CallGenerator* CallGenerator::for_predicted_call(ciKlass* predicted_receiver,
                                     /*exact_check=*/true, hit_prob);
 }
 
+CallGenerator* CallGenerator::for_predicted_call(ciKlass* const* predicted_receivers,
+                                                 const float* hit_probs,
+                                                 int num_receivers,
+                                                 CallGenerator* if_missed,
+                                                 CallGenerator* if_hit) {
+  if (num_receivers == 1) {
+    return for_predicted_call(predicted_receivers[0], if_missed, if_hit, hit_probs[0]);
+  }
+  return new PredictedCallGenerator(predicted_receivers, hit_probs, num_receivers,
+                                    if_missed, if_hit);
+}
+
 CallGenerator* CallGenerator::for_guarded_call(ciKlass* guarded_receiver,
                                                CallGenerator* if_missed,
                                                CallGenerator* if_hit) {
@@ -869,8 +908,10 @@ JVMState* PredictedCallGenerator::generate(JVMState* jvms) {
   Node* receiver = kit.argument(0);
   CompileLog* log = kit.C->log();
   if (log != nullptr) {
-    log->elem("predicted_call bci='%d' exact='%d' klass='%d'",
-              jvms->bci(), (_exact_check ? 1 : 0), log->identify(_predicted_receiver));
+    for (int i = 0; i < _num_receivers; i++) {
+      log->elem("predicted_call bci='%d' exact='%d' klass='%d'",
+                jvms->bci(), (_exact_check ? 1 : 0), log->identify(_predicted_receivers[i]));
+    }
   }
 
   receiver = kit.null_check_receiver_before_call(method());
@@ -883,20 +924,61 @@ JVMState* PredictedCallGenerator::generate(JVMState* jvms) {
   replaced_nodes.clone();
 
   Node* casted_receiver = receiver;  // will get updated in place...
-  Node* slow_ctl = nullptr;
-  if (_exact_check) {
-    slow_ctl = kit.type_check_receiver(receiver, _predicted_receiver, _hit_prob,
-                                       &casted_receiver);
-  } else {
-    slow_ctl = kit.subtype_check_receiver(receiver, _predicted_receiver,
-                                          &casted_receiver);
-  }
-
   SafePointNode* slow_map = nullptr;
   JVMState* slow_jvms = nullptr;
-  { PreserveJVMState pjvms(&kit);
-    kit.set_control(slow_ctl);
+
+  if (_num_receivers == 1) {
+    Node* slow_ctl = nullptr;
+    if (_exact_check) {
+      slow_ctl = kit.type_check_receiver(receiver, _predicted_receivers[0], _hit_probs[0],
+                                         &casted_receiver);
+    } else {
+      slow_ctl = kit.subtype_check_receiver(receiver, _predicted_receivers[0],
+                                            &casted_receiver);
+    }
+
+    { PreserveJVMState pjvms(&kit);
+      kit.set_control(slow_ctl);
+      if (!kit.stopped()) {
+        slow_jvms = _if_missed->generate(kit.sync_jvms());
+        if (kit.failing())
+          return nullptr;  // might happen because of NodeCountInliningCutoff
+        assert(slow_jvms != nullptr, "must be");
+        kit.add_exception_states_from(slow_jvms);
+        kit.set_map(slow_jvms->map());
+        if (!kit.stopped())
+          slow_map = kit.stop();
+      }
+    }
+
+    if (kit.stopped()) {
+      // Instance does not match the predicted type.
+      kit.set_jvms(slow_jvms);
+      return kit.transfer_exceptions_into_jvms();
+    }
+  } else {
+    assert(_exact_check, "multi-receiver predicted call requires exact checks");
+    Node* hit_ctls[MaxPredictedReceivers];
+    Node* hit_casteds[MaxPredictedReceivers];
+    int nhits = 0;
+
+    for (int i = 0; i < _num_receivers; i++) {
+      if (kit.stopped()) {
+        break;
+      }
+      Node* casted = receiver;
+      Node* next_slow = kit.type_check_receiver(receiver, _predicted_receivers[i],
+                                                _hit_probs[i], &casted);
+      if (!kit.stopped()) {
+        hit_ctls[nhits]    = kit.control();
+        hit_casteds[nhits] = casted;
+        nhits++;
+      }
+      kit.set_control(next_slow);
+    }
+
     if (!kit.stopped()) {
+      PreserveJVMState pjvms(&kit);
       slow_jvms = _if_missed->generate(kit.sync_jvms());
       if (kit.failing())
         return nullptr;  // might happen because of NodeCountInliningCutoff
@@ -906,19 +988,55 @@ JVMState* PredictedCallGenerator::generate(JVMState* jvms) {
       if (!kit.stopped())
         slow_map = kit.stop();
     }
+
+    if (nhits == 0) {
+      // Instance does not match any of the predicted types.
+      if (slow_jvms != nullptr) {
+        kit.set_jvms(slow_jvms);
+      } else {
+        kit.set_control(kit.top());
+      }
+      return kit.transfer_exceptions_into_jvms();
+    } else if (nhits == 1) {
+      kit.set_control(hit_ctls[0]);
+      casted_receiver = hit_casteds[0];
+    } else {
+      kit.C->set_has_split_ifs(true);
+      RegionNode* hit_region = new RegionNode(nhits + 1);
+      const Type* join_type = gvn.type(hit_casteds[0]);
+      hit_region->init_req(1, hit_ctls[0]);
+      for (int j = 1; j < nhits; j++) {
+        hit_region->init_req(j + 1, hit_ctls[j]);
+        join_type = join_type->meet_speculative(gvn.type(hit_casteds[j]));
+      }
+      Node* hit_ctl = gvn.transform(hit_region);
+      kit.set_control(hit_ctl);
+      if (hit_ctl == hit_region) {
+        PhiNode* rphi = new PhiNode(hit_region, join_type);
+        for (int j = 0; j < nhits; j++) {
+          rphi->init_req(j + 1, hit_casteds[j]);
+        }
+        casted_receiver = gvn.transform(rphi);
+      } else {
+        casted_receiver = receiver;
+        for (int j = 0; j < nhits; j++) {
+          if (hit_ctl == hit_ctls[j]) {
+            casted_receiver = hit_casteds[j];
+            break;
+          }
+        }
+      }
+    }
   }
 
-  if (kit.stopped()) {
-    // Instance does not match the predicted type.
-    kit.set_jvms(slow_jvms);
-    return kit.transfer_exceptions_into_jvms();
-  }
-
-  // Fall through if the instance matches the desired type.
+  // Fall through if the instance matches the desired type(s).
   kit.replace_in_map(receiver, casted_receiver);
 
   // Make the hot call:
   JVMState* new_jvms = _if_hit->generate(kit.sync_jvms());
+  if (kit.failing()) {
+    return nullptr;
+  }
   if (new_jvms == nullptr) {
     // Inline failed, so make a direct call.
     assert(_if_hit->is_inline(), "must have been a failed inline");

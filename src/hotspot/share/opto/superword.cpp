@@ -2113,6 +2113,59 @@ bool SuperWord::same_inputs(Node_List* p, int idx) {
   return true;
 }
 
+bool SuperWord::supports_variable_vector_shift(Node* p0, uint vlen) {
+  if (!Matcher::supports_vector_variable_shifts()) {
+    return false;
+  }
+  BasicType bt = velt_basic_type(p0);
+  int opc = p0->Opcode();
+  if (bt == T_INT) {
+    if (opc != Op_LShiftI && opc != Op_RShiftI && opc != Op_URShiftI) {
+      return false;
+    }
+  } else if (bt == T_LONG) {
+    if (opc != Op_LShiftL && opc != Op_RShiftL && opc != Op_URShiftL) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  if (!VectorNode::implemented(opc, vlen, bt)) {
+    return false;
+  }
+  // Per-lane shift counts are T_INT vectors; ensure masking (AndV + ReplicateI)
+  // and T_INT -> T_LONG widening (VectorCastI2X for long shifts) are supported.
+  if (!VectorNode::vector_size_supported_superword(T_INT, vlen) ||
+      !Matcher::match_rule_supported_vector(Op_AndV, vlen, T_INT) ||
+      !Matcher::match_rule_supported_vector(Op_ReplicateI, vlen, T_INT)) {
+    return false;
+  }
+  if (bt == T_LONG && !Matcher::match_rule_supported_vector(Op_VectorCastI2X, vlen, T_LONG)) {
+    return false;
+  }
+  return true;
+}
+
+// Check if a T_INT vector shift count is already bitwise-masked to [0..mask].
+static bool is_already_masked_shift_vec(Node* in2, juint mask) {
+  if (in2->Opcode() != Op_AndV) {
+    return false;
+  }
+  for (uint i = 1; i <= 2; i++) {
+    Node* m = in2->in(i);
+    if (m->Opcode() == Op_ReplicateI) {
+      const TypeInt* mt = m->in(1)->find_int_type();
+      if (mt != nullptr && mt->is_con()) {
+        jint c = mt->get_con();
+        if (((juint)c & ~mask) == 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 //------------------------------profitable---------------------------
 // For pack p, are all operands and all uses (with in the block) vector?
 bool SuperWord::profitable(Node_List* p) {
@@ -2144,14 +2197,19 @@ bool SuperWord::profitable(Node_List* p) {
     }
   }
   if (VectorNode::is_shift(p0)) {
-    // For now, return false if shift count is vector or not scalar promotion
-    // case (different shift counts) because it is not supported yet.
     Node* cnt = p0->in(2);
     Node_List* cnt_pk = my_pack(cnt);
-    if (cnt_pk != nullptr)
-      return false;
-    if (!same_inputs(p, 2))
-      return false;
+    if (cnt_pk != nullptr || !same_inputs(p, 2)) {
+      // Allow per-lane variable vector shifts on targets that support them
+      // (e.g. AVX2+ vpsllvd/vpsrlvd/vpsravd/vpsllvq/vpsrlvq) when the shift
+      // count is a matching T_INT vector pack or PopulateIndex.
+      if (!supports_variable_vector_shift(p0, p->size()) || !is_vector_use(p0, 2)) {
+        return false;
+      }
+      if (cnt_pk != nullptr && velt_basic_type(cnt) != T_INT) {
+        return false;
+      }
+    }
   }
   if (!p0->is_Store()) {
     // For now, return false if not all uses are vector.
@@ -2914,7 +2972,43 @@ bool SuperWord::output() {
           if (VectorNode::can_transform_shift_op(n, velt_basic_type(n))) {
             opc = Op_RShiftI;
           }
-          vn = VectorNode::make(opc, in1, in2, vlen, velt_basic_type(n));
+          bool is_var_shift = false;
+          if (VectorNode::is_shift(n) && !VectorNode::is_vshift_cnt(in2)) {
+            BasicType bt = velt_basic_type(n);
+            assert(bt == T_INT || bt == T_LONG, "variable vector shift only for int/long");
+            assert(in2->bottom_type()->isa_vect() &&
+                   in2->bottom_type()->is_vect()->element_basic_type() == T_INT &&
+                   in2->bottom_type()->is_vect()->length() == vlen,
+                   "variable shift count must be matching T_INT vector");
+            // Hardware variable vector shifts (e.g. AVX2 vpsllvd/vpsrlvd/vpsravd/vpsllvq/vpsrlvq)
+            // saturate/zero lanes when count >= lane width; mask shift counts per JLS 15.19.
+            juint mask = (bt == T_INT) ? (BitsPerInt - 1) : (BitsPerLong - 1);
+            if (!is_already_masked_shift_vec(in2, mask)) {
+              Node* mask_con = _igvn.intcon((jint)mask);
+              Node* mask_vec = VectorNode::scalar2vector(mask_con, vlen, TypeInt::INT);
+              _igvn.register_new_node_with_optimizer(mask_vec);
+              _phase->set_ctrl(mask_vec, _phase->get_ctrl(first));
+              _igvn._worklist.push(mask_vec);
+              VectorNode::trace_new_vector(mask_vec, "SuperWord");
+
+              in2 = VectorNode::make(Op_AndV, in2, mask_vec, TypeVect::make(T_INT, vlen));
+              _igvn.register_new_node_with_optimizer(in2);
+              _phase->set_ctrl(in2, _phase->get_ctrl(first));
+              _igvn._worklist.push(in2);
+              VectorNode::trace_new_vector(in2, "SuperWord");
+            }
+            if (bt == T_LONG) {
+              // Each T_INT lane is masked to [0..63] (non-negative), so sign-extension
+              // via VectorCastI2X (vpmovsxdq) zero-extends each lane into 64-bit T_LONG.
+              in2 = VectorCastNode::make(Op_VectorCastI2X, in2, T_LONG, vlen);
+              _igvn.register_new_node_with_optimizer(in2);
+              _phase->set_ctrl(in2, _phase->get_ctrl(first));
+              _igvn._worklist.push(in2);
+              VectorNode::trace_new_vector(in2, "SuperWord");
+            }
+            is_var_shift = true;
+          }
+          vn = VectorNode::make(opc, in1, in2, vlen, velt_basic_type(n), is_var_shift);
           vlen_in_bytes = vn->as_Vector()->length_in_bytes();
         }
       } else if (opc == Op_SqrtF || opc == Op_SqrtD ||
@@ -3172,10 +3266,12 @@ Node* SuperWord::vector_opd(Node_List* p, int opd_idx) {
 
   if (have_same_inputs) {
     if (opd->is_Vector() || opd->is_LoadVector()) {
-      assert(((opd_idx != 2) || !VectorNode::is_shift(p0)), "shift's count can't be vector");
       if (opd_idx == 2 && VectorNode::is_shift(p0)) {
-        NOT_PRODUCT(if(is_trace_loop_reverse() || TraceLoopOpts) {tty->print_cr("shift's count can't be vector");})
-        return nullptr;
+        if (!supports_variable_vector_shift(p0, vlen)) {
+          assert(false, "shift's count can't be vector");
+          NOT_PRODUCT(if(is_trace_loop_reverse() || TraceLoopOpts) {tty->print_cr("shift's count can't be vector");})
+          return nullptr;
+        }
       }
       return opd; // input is matching vector
     }
@@ -3335,7 +3431,7 @@ bool SuperWord::is_vector_use(Node* use, int u_idx) {
     Node* n = u_pk->at(0)->in(u_idx);
     if (n == iv()) {
       // check for index population
-      BasicType bt = velt_basic_type(use);
+      BasicType bt = (u_idx == 2 && VectorNode::is_shift(use)) ? T_INT : velt_basic_type(use);
       if (!VectorNode::is_populate_index_supported(bt)) return false;
       for (uint i = 1; i < u_pk->size(); i++) {
         // We can create a vector filled with iv indices if all other nodes
@@ -3605,8 +3701,18 @@ void SuperWord::compute_max_depth() {
 }
 
 BasicType SuperWord::longer_type_for_conversion(Node* n) {
-  if (!(VectorNode::is_convert_opcode(n->Opcode()) ||
-        requires_long_to_int_conversion(n->Opcode())) ||
+  int opc = n->Opcode();
+  if ((opc == Op_LShiftL || opc == Op_RShiftL || opc == Op_URShiftL) &&
+      Matcher::supports_vector_variable_shifts() &&
+      in_bb(n->in(2))) {
+    assert(in_bb(n), "must be in the bb");
+    if (velt_basic_type(n) == T_LONG && velt_basic_type(n->in(2)) == T_INT) {
+      return T_LONG;
+    }
+    return T_ILLEGAL;
+  }
+  if (!(VectorNode::is_convert_opcode(opc) ||
+        requires_long_to_int_conversion(opc)) ||
       !in_bb(n->in(1))) {
     return T_ILLEGAL;
   }

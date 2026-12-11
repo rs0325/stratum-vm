@@ -33,12 +33,14 @@
 // This class is used to determine the frequently called method
 // at some call site
 class ciCallProfile : StackObj {
+public:
+  enum { MorphismLimit = 4 }; // Max call site's morphism we care about
+
 private:
   // Fields are initialized directly by ciMethod::call_profile_at_bci.
   friend class ciMethod;
   friend class ciMethodHandle;
 
-  enum { MorphismLimit = 2 }; // Max call site's morphism we care about
   int  _limit;                // number of receivers have been determined
   int  _morphism;             // determined call site's morphism
   int  _count;                // # times has this call been executed
@@ -57,6 +59,7 @@ private:
 
 public:
   // Note:  The following predicates return false for invalid profiles:
+  int       limit() const             { return _limit; }
   bool      has_receiver(int i) const { return _limit > i; }
   int       morphism() const          { return _morphism; }
 

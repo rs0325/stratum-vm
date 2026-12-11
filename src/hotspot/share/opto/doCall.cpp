@@ -208,91 +208,232 @@ CallGenerator* Compile::call_generator(ciMethod* callee, int vtable_index, bool 
 
     // Try using the type profile.
     if (call_does_dispatch && site_count > 0 && UseTypeProfile) {
-      // The major receiver's count >= TypeProfileMajorReceiverPercent of site_count.
-      bool have_major_receiver = profile.has_receiver(0) && (100.*profile.receiver_prob(0) >= (float)TypeProfileMajorReceiverPercent);
-      ciMethod* receiver_method = nullptr;
-
-      int morphism = profile.morphism();
+      // First check if a speculative receiver type is available (avoids polymorphic checks).
       if (speculative_receiver_type != nullptr) {
         if (!too_many_traps_or_recompiles(caller, bci, Deoptimization::Reason_speculate_class_check)) {
-          // We have a speculative type, we should be able to resolve
-          // the call. We do that before looking at the profiling at
-          // this invoke because it may lead to bimorphic inlining which
-          // a speculative type should help us avoid.
-          receiver_method = callee->resolve_invoke(jvms->method()->holder(),
-                                                   speculative_receiver_type);
-          if (receiver_method == nullptr) {
-            speculative_receiver_type = nullptr;
-          } else {
-            morphism = 1;
-          }
-        } else {
-          // speculation failed before. Use profiling at the call
-          // (could allow bimorphic inlining for instance).
-          speculative_receiver_type = nullptr;
-        }
-      }
-      if (receiver_method == nullptr &&
-          (have_major_receiver || morphism == 1 ||
-           (morphism == 2 && UseBimorphicInlining))) {
-        // receiver_method = profile.method();
-        // Profiles do not suggest methods now.  Look it up in the major receiver.
-        receiver_method = callee->resolve_invoke(jvms->method()->holder(),
-                                                      profile.receiver(0));
-      }
-      if (receiver_method != nullptr) {
-        // The single majority receiver sufficiently outweighs the minority.
-        CallGenerator* hit_cg = this->call_generator(receiver_method,
-              vtable_index, !call_does_dispatch, jvms, allow_inline, prof_factor);
-        if (hit_cg != nullptr) {
-          // Look up second receiver.
-          CallGenerator* next_hit_cg = nullptr;
-          ciMethod* next_receiver_method = nullptr;
-          if (morphism == 2 && UseBimorphicInlining) {
-            next_receiver_method = callee->resolve_invoke(jvms->method()->holder(),
-                                                               profile.receiver(1));
-            if (next_receiver_method != nullptr) {
-              next_hit_cg = this->call_generator(next_receiver_method,
-                                  vtable_index, !call_does_dispatch, jvms,
-                                  allow_inline, prof_factor);
-              if (next_hit_cg != nullptr && !next_hit_cg->is_inline() &&
-                  have_major_receiver && UseOnlyInlinedBimorphic) {
-                  // Skip if we can't inline second receiver's method
-                  next_hit_cg = nullptr;
+          ciMethod* spec_method = callee->resolve_invoke(jvms->method()->holder(),
+                                                         speculative_receiver_type);
+          if (spec_method != nullptr) {
+            CallGenerator* hit_cg = this->call_generator(spec_method,
+                  vtable_index, !call_does_dispatch, jvms, allow_inline, prof_factor);
+            if (hit_cg != nullptr) {
+              CallGenerator* miss_cg = CallGenerator::for_uncommon_trap(callee,
+                  Deoptimization::Reason_speculate_class_check,
+                  Deoptimization::Action_maybe_recompile);
+              if (miss_cg != nullptr) {
+                trace_type_profile(C, jvms->method(), jvms->depth() - 1, jvms->bci(),
+                                   spec_method, speculative_receiver_type, site_count, receiver_count);
+                CallGenerator* cg = CallGenerator::for_predicted_call(speculative_receiver_type, miss_cg, hit_cg, 1.0f);
+                if (cg != nullptr) return cg;
               }
             }
           }
-          CallGenerator* miss_cg;
-          Deoptimization::DeoptReason reason = (morphism == 2
-                                               ? Deoptimization::Reason_bimorphic
-                                               : Deoptimization::reason_class_check(speculative_receiver_type != nullptr));
-          if ((morphism == 1 || (morphism == 2 && next_hit_cg != nullptr)) &&
-              !too_many_traps_or_recompiles(caller, bci, reason)
-             ) {
-            // Generate uncommon trap for class check failure path
-            // in case of monomorphic or bimorphic virtual call site.
-            miss_cg = CallGenerator::for_uncommon_trap(callee, reason,
-                        Deoptimization::Action_maybe_recompile);
-          } else {
-            // Generate virtual call for class check failure path
-            // in case of polymorphic virtual call site.
-            miss_cg = (IncrementalInlineVirtual ? CallGenerator::for_late_inline_virtual(callee, vtable_index, prof_factor)
-                                                : CallGenerator::for_virtual_call(callee, vtable_index));
+        }
+        // Speculation failed or had too many traps. Use profiling at the call
+        // (could allow bimorphic/polymorphic inlining for instance).
+        speculative_receiver_type = nullptr;
+      }
+
+      if (profile.has_receiver(0)) {
+        // Resolve profiled receivers and deduplicate by resolved ciMethod* so multiple
+        // subclasses inheriting the same target method share a single inlined body
+        // behind a multi-klass predicted guard.
+        struct TargetGroup {
+          ciMethod* method;
+          int       num_klasses;
+          ciKlass*  klasses[ciCallProfile::MorphismLimit];
+          int       counts[ciCallProfile::MorphismLimit];
+          float     probs[ciCallProfile::MorphismLimit];
+          int       total_count;
+          float     total_prob;
+          CallGenerator* cg;
+        };
+
+        TargetGroup groups[ciCallProfile::MorphismLimit];
+        int num_groups = 0;
+        const int num_profiled = UseBimorphicInlining ? profile.limit() : 1;
+        bool all_resolved = (num_profiled == profile.limit());
+
+        for (int i = 0; i < num_profiled; i++) {
+          ciKlass* recv = profile.receiver(i);
+          int rcount = profile.receiver_count(i);
+          float rprob = profile.receiver_prob(i);
+          if (recv == nullptr || !recv->is_loaded() || recv->is_interface()) {
+            all_resolved = false;
+            continue;
           }
-          if (miss_cg != nullptr) {
-            if (next_hit_cg != nullptr) {
-              assert(speculative_receiver_type == nullptr, "shouldn't end up here if we used speculation");
-              trace_type_profile(C, jvms->method(), jvms->depth() - 1, jvms->bci(), next_receiver_method, profile.receiver(1), site_count, profile.receiver_count(1));
-              // We don't need to record dependency on a receiver here and below.
-              // Whenever we inline, the dependency is added by Parse::Parse().
-              miss_cg = CallGenerator::for_predicted_call(profile.receiver(1), miss_cg, next_hit_cg, PROB_MAX);
+          ciMethod* rm = callee->resolve_invoke(jvms->method()->holder(), recv);
+          if (rm == nullptr) {
+            all_resolved = false;
+            continue;
+          }
+          int gidx = -1;
+          for (int g = 0; g < num_groups; g++) {
+            if (groups[g].method == rm) {
+              gidx = g;
+              break;
             }
+          }
+          if (gidx < 0) {
+            gidx = num_groups++;
+            groups[gidx].method      = rm;
+            groups[gidx].num_klasses = 0;
+            groups[gidx].total_count = 0;
+            groups[gidx].total_prob  = 0.0f;
+            groups[gidx].cg          = nullptr;
+          }
+          // Merge duplicate klass entries if lock-free MDO updates recorded the same klass twice.
+          int kidx = -1;
+          for (int k = 0; k < groups[gidx].num_klasses; k++) {
+            if (groups[gidx].klasses[k] == recv) {
+              kidx = k;
+              break;
+            }
+          }
+          if (kidx < 0) {
+            kidx = groups[gidx].num_klasses++;
+            groups[gidx].klasses[kidx] = recv;
+            groups[gidx].counts[kidx]  = rcount;
+            groups[gidx].probs[kidx]   = rprob;
+          } else {
+            groups[gidx].counts[kidx]  = saturated_add(groups[gidx].counts[kidx], rcount);
+            groups[gidx].probs[kidx]  += rprob;
+          }
+          groups[gidx].total_count = saturated_add(groups[gidx].total_count, rcount);
+          groups[gidx].total_prob += rprob;
+        }
+
+        // Sort deduplicated target groups in descending order of combined probability.
+        for (int i = 1; i < num_groups; i++) {
+          TargetGroup key = groups[i];
+          int j = i - 1;
+          while (j >= 0 && groups[j].total_prob < key.total_prob) {
+            groups[j + 1] = groups[j];
+            j--;
+          }
+          groups[j + 1] = key;
+        }
+
+        if (num_groups > 0) {
+          const int morphism = profile.morphism();
+          // The major target group's combined count >= TypeProfileMajorReceiverPercent of site_count.
+          const bool have_major_receiver =
+              (100.0f * groups[0].total_prob >= (float)TypeProfileMajorReceiverPercent);
+
+          int candidates = 0;
+          bool require_inline_all = false;
+          if (morphism == 1 || (morphism >= 2 && num_groups == 1 && all_resolved && UseBimorphicInlining)) {
+            // Monomorphic (single receiver, or all observed receivers resolve to one ciMethod*).
+            candidates = 1;
+          } else if (morphism == 2 && UseBimorphicInlining) {
+            // Exact bimorphic call site.
+            candidates = num_groups;
+          } else if (morphism >= 3 && morphism <= ciCallProfile::MorphismLimit && UseBimorphicInlining) {
+            // Exact 3-way or 4-way polymorphic call site.
+            candidates = num_groups;
+            require_inline_all = !have_major_receiver;
+          } else if (have_major_receiver) {
+            // Major single (or target-deduplicated) receiver outweighs minority.
+            candidates = 1;
+          } else if (UseBimorphicInlining) {
+            // Skewed megamorphic / overflowed site: inline hot top-2 or dominant top-1
+            // guarded by exact klass checks with a virtual call miss fallback.
+            if (num_groups >= 2 &&
+                groups[0].total_prob >= 0.35f &&
+                groups[1].total_prob >= 0.10f &&
+                (groups[0].total_prob + groups[1].total_prob) >= 0.70f) {
+              candidates = 2;
+              require_inline_all = true;
+            } else if (groups[0].total_prob >= 0.55f) {
+              candidates = 1;
+              require_inline_all = true;
+            }
+          }
+
+          int selected[ciCallProfile::MorphismLimit];
+          int num_selected = 0;
+          for (int g = 0; g < candidates; g++) {
+            CallGenerator* cg = this->call_generator(groups[g].method,
+                  vtable_index, !call_does_dispatch, jvms, allow_inline, prof_factor);
+            if (cg == nullptr) {
+              continue;
+            }
+            const bool is_inlined_or_late = cg->is_inline() || cg->is_late_inline();
+            if (!is_inlined_or_late) {
+              if (require_inline_all) {
+                continue;
+              }
+              if (g > 0 && morphism >= 3) {
+                continue;
+              }
+              if (g > 0 && morphism == 2 && have_major_receiver && UseOnlyInlinedBimorphic) {
+                // Skip if we can't inline second receiver's method
+                continue;
+              }
+            }
+            groups[g].cg = cg;
+            selected[num_selected++] = g;
+          }
+
+          if (num_selected > 0) {
+            const bool all_covered = (morphism > 0) && all_resolved && (num_selected == num_groups);
+            const Deoptimization::DeoptReason reason =
+                (morphism == 1 ? Deoptimization::reason_class_check(false)
+                               : Deoptimization::Reason_bimorphic);
+            const bool use_trap = all_covered && !too_many_traps_or_recompiles(caller, bci, reason);
+
+            CallGenerator* miss_cg;
+            if (use_trap) {
+              // Generate uncommon trap for class check failure path when all observed
+              // receivers at a non-overflowed call site are covered.
+              miss_cg = CallGenerator::for_uncommon_trap(callee, reason,
+                          Deoptimization::Action_maybe_recompile);
+            } else {
+              // Generate virtual call for class check failure path
+              // in case of polymorphic/megamorphic virtual call site.
+              miss_cg = (IncrementalInlineVirtual ? CallGenerator::for_late_inline_virtual(callee, vtable_index, prof_factor)
+                                                  : CallGenerator::for_virtual_call(callee, vtable_index));
+            }
+
             if (miss_cg != nullptr) {
-              ciKlass* k = speculative_receiver_type != nullptr ? speculative_receiver_type : profile.receiver(0);
-              trace_type_profile(C, jvms->method(), jvms->depth() - 1, jvms->bci(), receiver_method, k, site_count, receiver_count);
-              float hit_prob = speculative_receiver_type != nullptr ? 1.0 : profile.receiver_prob(0);
-              CallGenerator* cg = CallGenerator::for_predicted_call(k, miss_cg, hit_cg, hit_prob);
-              if (cg != nullptr)  return cg;
+              // Compute forward conditional probabilities for every predicted klass check.
+              float cond_probs[ciCallProfile::MorphismLimit][ciCallProfile::MorphismLimit];
+              float remaining = 1.0f;
+              for (int s = 0; s < num_selected; s++) {
+                TargetGroup& grp = groups[selected[s]];
+                for (int k = 0; k < grp.num_klasses; k++) {
+                  const bool is_last_check = (s == num_selected - 1) && (k == grp.num_klasses - 1);
+                  float p = grp.probs[k];
+                  float cp;
+                  if (use_trap && is_last_check) {
+                    cp = PROB_MAX;
+                  } else if (remaining <= 0.0f) {
+                    cp = PROB_MAX;
+                  } else {
+                    cp = p / remaining;
+                    if (cp > PROB_MAX) cp = PROB_MAX;
+                    if (cp < PROB_MIN) cp = PROB_MIN;
+                  }
+                  cond_probs[s][k] = cp;
+                  remaining -= p;
+                  if (remaining < 0.0f) remaining = 0.0f;
+                }
+              }
+
+              // Wrap predicted calls from innermost (coldest selected) to outermost (hottest).
+              // We don't need to record dependency on a receiver here: whenever we inline,
+              // the dependency is added by Parse::Parse().
+              CallGenerator* chain_cg = miss_cg;
+              for (int s = num_selected - 1; s >= 0 && chain_cg != nullptr; s--) {
+                TargetGroup& grp = groups[selected[s]];
+                for (int k = 0; k < grp.num_klasses; k++) {
+                  trace_type_profile(C, jvms->method(), jvms->depth() - 1, jvms->bci(),
+                                     grp.method, grp.klasses[k], site_count, grp.counts[k]);
+                }
+                chain_cg = CallGenerator::for_predicted_call(
+                    grp.klasses, cond_probs[s], grp.num_klasses, chain_cg, grp.cg);
+              }
+              if (chain_cg != nullptr) return chain_cg;
             }
           }
         }
