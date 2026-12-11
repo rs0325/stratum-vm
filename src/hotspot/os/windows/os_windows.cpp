@@ -143,20 +143,19 @@ LPTOP_LEVEL_EXCEPTION_FILTER previousUnhandledExceptionFilter = nullptr;
 // save DLL module handle, used by GetModuleFileName
 
 HINSTANCE vm_lib_handle;
+static bool _high_res_timer_active = false;
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   switch (reason) {
   case DLL_PROCESS_ATTACH:
     vm_lib_handle = hinst;
-    if (ForceTimeHighResolution) {
-      timeBeginPeriod(1L);
-    }
     WindowsDbgHelp::pre_initialize();
     SymbolEngine::pre_initialize();
     break;
   case DLL_PROCESS_DETACH:
-    if (ForceTimeHighResolution) {
+    if (_high_res_timer_active) {
       timeEndPeriod(1L);
+      _high_res_timer_active = false;
     }
 #if defined(USE_VECTORED_EXCEPTION_HANDLING)
     if (topLevelVectoredExceptionHandler != nullptr) {
@@ -883,6 +882,9 @@ int os::active_processor_count() {
   }
 
   bool schedules_all_processor_groups = win32::is_windows_11_or_greater() || win32::is_windows_server_2022_or_greater();
+  if (FLAG_IS_DEFAULT(UseAllWindowsProcessorGroups) && schedules_all_processor_groups) {
+    FLAG_SET_ERGO(UseAllWindowsProcessorGroups, true);
+  }
   if (UseAllWindowsProcessorGroups && !schedules_all_processor_groups && !win32::processor_group_warning_displayed()) {
     win32::set_processor_group_warning_displayed(true);
     FLAG_SET_DEFAULT(UseAllWindowsProcessorGroups, false);
@@ -1194,6 +1196,9 @@ void os::javaTimeSystemUTC(jlong &seconds, jlong &nanos) {
 jlong os::javaTimeNanos() {
     LARGE_INTEGER current_count;
     QueryPerformanceCounter(&current_count);
+    if (performance_frequency == 10000000) {
+      return as_long(current_count) * 100;
+    }
     double current = as_long(current_count);
     double freq = performance_frequency;
     jlong time = (jlong)((current/freq) * NANOSECS_PER_SEC);
@@ -4724,9 +4729,16 @@ jint os::init_2(void) {
   // initialize thread priority policy
   prio_init();
 
+  if (ForceTimeHighResolution && !_high_res_timer_active) {
+    if (timeBeginPeriod(1L) == TIMERR_NOERROR) {
+      _high_res_timer_active = true;
+    }
+  }
+
+  const bool numa_requested = UseNUMA;
   UseNUMA = false; // We don't fully support this yet
 
-  if (UseNUMAInterleaving || (UseNUMA && FLAG_IS_DEFAULT(UseNUMAInterleaving))) {
+  if (UseNUMAInterleaving || (numa_requested && FLAG_IS_DEFAULT(UseNUMAInterleaving))) {
     if (!numa_interleaving_init()) {
       FLAG_SET_ERGO(UseNUMAInterleaving, false);
     } else if (!UseNUMAInterleaving) {
@@ -5524,36 +5536,24 @@ bool os::pd_unmap_memory(char* addr, size_t bytes) {
   return true;
 }
 
-class HighResolutionInterval : public CHeapObj<mtThread> {
-  // The default timer resolution seems to be 10 milliseconds.
-  // (Where is this written down?)
-  // If someone wants to sleep for only a fraction of the default,
-  // then we set the timer resolution down to 1 millisecond for
-  // the duration of their interval.
-  // We carefully set the resolution back, since otherwise we
-  // seem to incur an overhead (3%?) that we don't need.
-  // CONSIDER: if ms is small, say 3, then we should run with a high resolution time.
-  // Buf if ms is large, say 500, or 503, we should avoid the call to timeBeginPeriod().
-  // Alternatively, we could compute the relative error (503/500 = .6%) and only use
-  // timeBeginPeriod() if the relative error exceeded some threshold.
-  // timeBeginPeriod() has been linked to problems with clock drift on win32 systems and
-  // to decreased efficiency related to increased timer "tick" rates.  We want to minimize
-  // (a) calls to timeBeginPeriod() and timeEndPeriod() and (b) time spent with high
-  // resolution timers running.
+class HighResolutionInterval : public StackObj {
  private:
-  jlong resolution;
+  bool _enabled;
  public:
-  HighResolutionInterval(jlong ms) {
-    resolution = ms % 10L;
-    if (resolution != 0) {
-      MMRESULT result = timeBeginPeriod(1L);
+  explicit HighResolutionInterval(jlong ms) : _enabled(false) {
+    // Enable 1ms timer resolution for short intervals (<= 100ms, including
+    // multiples of 10ms such as 10ms/20ms/50ms game tick sleeps) unless the
+    // process-wide high-resolution timer is already active.
+    if (!_high_res_timer_active && ms > 0 && ms <= 100) {
+      if (timeBeginPeriod(1L) == TIMERR_NOERROR) {
+        _enabled = true;
+      }
     }
   }
   ~HighResolutionInterval() {
-    if (resolution != 0) {
-      MMRESULT result = timeEndPeriod(1L);
+    if (_enabled) {
+      timeEndPeriod(1L);
     }
-    resolution = 0L;
   }
 };
 
@@ -5680,16 +5680,12 @@ int PlatformEvent::park(jlong Millis) {
     if (Millis > MAXTIMEOUT) {
       prd = MAXTIMEOUT;
     }
-    HighResolutionInterval *phri = nullptr;
-    if (!ForceTimeHighResolution) {
-      phri = new HighResolutionInterval(prd);
-    }
+    HighResolutionInterval hri(prd);
     rv = ::WaitForSingleObject(_ParkHandle, prd);
     assert(rv == WAIT_OBJECT_0 || rv == WAIT_TIMEOUT, "WaitForSingleObject failed");
     if (rv == WAIT_TIMEOUT) {
       Millis -= prd;
     }
-    delete phri; // if it is null, harmless
   }
   v = _Event;
   _Event = 0;
@@ -5795,6 +5791,7 @@ void Parker::park(bool isAbsolute, jlong time) {
     ThreadBlockInVM tbivm(thread);
     OSThreadWaitState osts(thread->osthread(), false /* not Object.wait() */);
 
+    HighResolutionInterval hri(time == INFINITE ? 0 : time);
     WaitForSingleObject(_ParkHandle, time);
     ResetEvent(_ParkHandle);
   }

@@ -219,19 +219,19 @@ ZDriverRequest rule_minor_allocation_rate_dynamic(const ZDirectorStats& stats,
 ZDriverRequest rule_soft_minor_allocation_rate_dynamic(const ZDirectorStats& stats,
                                                        double serial_gc_time_passed,
                                                        double parallel_gc_time_passed) {
-    return rule_minor_allocation_rate_dynamic(stats,
-                                              0.0 /* serial_gc_time_passed */,
-                                              0.0 /* parallel_gc_time_passed */,
-                                              false /* conservative_alloc_rate */,
-                                              stats._heap._soft_max_heap_size /* capacity */);
+  return rule_minor_allocation_rate_dynamic(stats,
+                                            serial_gc_time_passed,
+                                            parallel_gc_time_passed,
+                                            false /* conservative_alloc_rate */,
+                                            stats._heap._soft_max_heap_size /* capacity */);
 }
 
 ZDriverRequest rule_semi_hard_minor_allocation_rate_dynamic(const ZDirectorStats& stats,
                                                             double serial_gc_time_passed,
                                                             double parallel_gc_time_passed) {
   return rule_minor_allocation_rate_dynamic(stats,
-                                            0.0 /* serial_gc_time_passed */,
-                                            0.0 /* parallel_gc_time_passed */,
+                                            serial_gc_time_passed,
+                                            parallel_gc_time_passed,
                                             false /* conservative_alloc_rate */,
                                             ZHeap::heap()->max_capacity() /* capacity */);
 }
@@ -240,8 +240,8 @@ ZDriverRequest rule_hard_minor_allocation_rate_dynamic(const ZDirectorStats& sta
                                                        double serial_gc_time_passed,
                                                        double parallel_gc_time_passed) {
   return rule_minor_allocation_rate_dynamic(stats,
-                                            0.0 /* serial_gc_time_passed */,
-                                            0.0 /* parallel_gc_time_passed */,
+                                            serial_gc_time_passed,
+                                            parallel_gc_time_passed,
                                             true /* conservative_alloc_rate */,
                                             ZHeap::heap()->max_capacity() /* capacity */);
 }

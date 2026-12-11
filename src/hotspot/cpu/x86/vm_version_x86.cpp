@@ -2139,8 +2139,8 @@ bool VM_Version::is_intel_cascade_lake() {
 // has improved implementation of 64-byte load/stores and so the default
 // threshold is set to 0 for these platforms.
 int VM_Version::avx3_threshold() {
-  return (is_intel_family_core() &&
-          supports_serialize() &&
+  return (((is_intel_family_core() && supports_serialize()) ||
+           (is_amd() && supports_evex())) &&
           FLAG_IS_DEFAULT(AVX3Threshold)) ? 0 : AVX3Threshold;
 }
 
