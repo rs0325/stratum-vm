@@ -17,7 +17,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 CONF_NAME="${CONF_NAME:-linux-x86_64-server-release}"
 VENDOR_NAME="${VENDOR_NAME:-Stratum VM}"
-VENDOR_URL="${VENDOR_URL:-https://github.com/stratum-vm/stratum-vm}"
+VENDOR_URL="${VENDOR_URL:-https://github.com/rs0325/stratum-vm}"
 VENDOR_BUG_URL="${VENDOR_BUG_URL:-${VENDOR_URL}/issues}"
 VERSION_OPT="${VERSION_OPT:-stratum}"
 # Default to "none" (--without-version-pre) so java.version is GA-style (e.g. 21.0.14)
