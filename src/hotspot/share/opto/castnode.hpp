@@ -208,6 +208,7 @@ class CastPPNode: public ConstraintCastNode {
   public:
   CastPPNode (Node *n, const Type *t, DependencyType dependency = RegularDependency, const TypeTuple* types = nullptr)
     : ConstraintCastNode(n, t, dependency, types) {
+    init_class_id(Class_CastPP);
   }
   virtual int Opcode() const;
   virtual uint ideal_reg() const { return Op_RegP; }
