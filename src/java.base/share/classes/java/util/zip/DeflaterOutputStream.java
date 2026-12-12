@@ -77,6 +77,8 @@ public class DeflaterOutputStream extends FilterOutputStream {
 
     private final boolean syncFlush;
 
+    private byte[] singleByteBuf;
+
     /**
      * Creates a new output stream with the specified compressor,
      * buffer size and flush mode.
@@ -203,9 +205,12 @@ public class DeflaterOutputStream extends FilterOutputStream {
      */
     @Override
     public void write(int b) throws IOException {
-        byte[] buf = new byte[1];
-        buf[0] = (byte)(b & 0xff);
-        write(buf, 0, 1);
+        byte[] single = singleByteBuf;
+        if (single == null) {
+            single = singleByteBuf = new byte[1];
+        }
+        single[0] = (byte)(b & 0xff);
+        write(single, 0, 1);
     }
 
     /**

@@ -28,17 +28,22 @@
  * Native method support for java.util.zip.Inflater
  *
  * Stratum VM optimizations:
- *  1. Avoids G1 GCLocker pinning for heap byte[] <= 128 KB via stack (<= 8 KB)
+ *  1. Lazy zlib-ng initialization: defers inflateInit2() (~40 KB allocation)
+ *     until the zlib-ng fallback path is actually entered.
+ *  2. Avoids G1 GCLocker pinning for heap byte[] <= 128 KB via stack (<= 8 KB)
  *     or per-Inflater reusable C scratch buffers + GetByteArrayRegion /
  *     SetByteArrayRegion.
- *  2. One-shot whole-buffer fast path using libdeflate (runtime SIMD) for
- *     fresh/reset streams, transparently falling back to zlib-ng for streaming,
- *     preset dictionaries (Z_NEED_DICT), and exact DataFormatException reporting.
- *  3. Stateless lock-free pooled one-shot raw DEFLATE helper (inflateRawOneShot0)
+ *  3. One-shot whole-buffer fast path using pooled libdeflate decompressors
+ *     (runtime SIMD) for fresh/reset streams, transparently falling back to
+ *     zlib-ng for streaming, preset dictionaries (Z_NEED_DICT), and exact
+ *     DataFormatException reporting.
+ *  4. Stateless lock-free pooled one-shot raw DEFLATE helper (inflateRawOneShot0)
  *     for ZipFile/JAR entry extraction (<= 256 KB), bypassing Inflater/Cleaner
  *     allocation and GCLocker pinning entirely.
- *  4. Interrupt-safe lock-free positional POSIX pread64 helper (preadUpTo0) for
- *     ZipFile concurrent reads without seek() serialization or GCLocker pinning.
+ *  5. Interrupt-safe lock-free positional read helper (preadUpTo0): POSIX
+ *     pread64 on Unix and ReOpenFile/CreateFileW + FILE_FLAG_OVERLAPPED ReadFile
+ *     with FLS-cached thread-local events on Windows, eliminating seek()
+ *     serialization and GCLocker pinning on both platforms.
  */
 
 #if !defined(_WIN32) && !defined(__APPLE__) && !defined(_GNU_SOURCE) && \
@@ -46,13 +51,19 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/types.h>
 #include <unistd.h>
 #if defined(__linux__) && (defined(_LARGEFILE64_SOURCE) || defined(_GNU_SOURCE))
@@ -85,10 +96,8 @@
 
 typedef struct {
     z_stream strm;
-#ifdef STRATUM_USE_LIBDEFLATE
-    struct libdeflate_decompressor *ld_decomp;
-#endif
     int nowrap;
+    int strm_initialized;
     int has_dict;
     int zlib_active;
     int ld_finished;
@@ -100,6 +109,60 @@ typedef struct {
 
 static jfieldID inputConsumedID;
 static jfieldID outputConsumedID;
+
+#ifdef _WIN32
+static INIT_ONCE g_win_fls_once = INIT_ONCE_STATIC_INIT;
+static DWORD g_win_event_fls = FLS_OUT_OF_INDEXES;
+
+static VOID WINAPI win_fls_close_event(PVOID lpFlsData)
+{
+    if (lpFlsData != NULL) {
+        CloseHandle((HANDLE)lpFlsData);
+    }
+}
+
+static BOOL WINAPI win_init_fls_once(PINIT_ONCE initOnce, PVOID param, PVOID *context)
+{
+    (void)initOnce;
+    (void)param;
+    (void)context;
+    g_win_event_fls = FlsAlloc(win_fls_close_event);
+    return TRUE;
+}
+
+static HANDLE win_get_thread_event(int *is_temporary)
+{
+    *is_temporary = 0;
+    InitOnceExecuteOnce(&g_win_fls_once, win_init_fls_once, NULL, NULL);
+    if (g_win_event_fls != FLS_OUT_OF_INDEXES) {
+        HANDLE ev = (HANDLE)FlsGetValue(g_win_event_fls);
+        if (ev == NULL) {
+            ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (ev != NULL) {
+                if (!FlsSetValue(g_win_event_fls, (PVOID)ev)) {
+                    *is_temporary = 1;
+                }
+            }
+        }
+        return ev;
+    }
+    *is_temporary = 1;
+    return CreateEventW(NULL, TRUE, FALSE, NULL);
+}
+#endif
+
+static int ensure_inflate_strm(InflateContext *ctx)
+{
+    if (ctx->strm_initialized) {
+        return Z_OK;
+    }
+    memset(&ctx->strm, 0, sizeof(ctx->strm));
+    int ret = inflateInit2(&ctx->strm, ctx->nowrap ? -MAX_WBITS : MAX_WBITS);
+    if (ret == Z_OK) {
+        ctx->strm_initialized = 1;
+    }
+    return ret;
+}
 
 #ifdef STRATUM_USE_LIBDEFLATE
 
@@ -357,30 +420,12 @@ Java_java_util_zip_Inflater_init(JNIEnv *env, jclass cls, jboolean nowrap)
     if (ctx == NULL) {
         JNU_ThrowOutOfMemoryError(env, 0);
         return jlong_zero;
-    } else {
-        const char *msg;
-        int ret = inflateInit2(&ctx->strm, nowrap ? -MAX_WBITS : MAX_WBITS);
-        switch (ret) {
-          case Z_OK:
-            ctx->nowrap = nowrap ? 1 : 0;
-            return ptr_to_jlong(ctx);
-          case Z_MEM_ERROR:
-            free(ctx);
-            JNU_ThrowOutOfMemoryError(env, 0);
-            return jlong_zero;
-          default:
-            msg = ((ctx->strm.msg != NULL) ? ctx->strm.msg :
-                   (ret == Z_VERSION_ERROR) ?
-                   "zlib returned Z_VERSION_ERROR: "
-                   "compile time and runtime zlib implementations differ" :
-                   (ret == Z_STREAM_ERROR) ?
-                   "inflateInit2 returned Z_STREAM_ERROR" :
-                   "unknown error initializing zlib library");
-            free(ctx);
-            JNU_ThrowInternalError(env, msg);
-            return jlong_zero;
-        }
     }
+
+    ctx->nowrap = nowrap ? 1 : 0;
+    ctx->strm_initialized = 0;
+    ctx->strm.adler = 1L;
+    return ptr_to_jlong(ctx);
 }
 
 static void checkSetDictionaryResult(JNIEnv *env, InflateContext *ctx, int res)
@@ -400,6 +445,24 @@ static void checkSetDictionaryResult(JNIEnv *env, InflateContext *ctx, int res)
     }
 }
 
+static int prepareInflateSetDictionary(JNIEnv *env, InflateContext *ctx)
+{
+    if (ctx->ld_finished) {
+        JNU_ThrowIllegalArgumentException(env, "invalid dictionary state");
+        return 0;
+    }
+    int init_res = ensure_inflate_strm(ctx);
+    if (init_res == Z_MEM_ERROR) {
+        JNU_ThrowOutOfMemoryError(env, 0);
+        return 0;
+    }
+    if (init_res != Z_OK) {
+        JNU_ThrowInternalError(env, ctx->strm.msg != NULL ? ctx->strm.msg : "inflateInit2 failed");
+        return 0;
+    }
+    return 1;
+}
+
 JNIEXPORT void JNICALL
 Java_java_util_zip_Inflater_setDictionary(JNIEnv *env, jclass cls, jlong addr,
                                           jbyteArray b, jint off, jint len)
@@ -407,19 +470,25 @@ Java_java_util_zip_Inflater_setDictionary(JNIEnv *env, jclass cls, jlong addr,
     (void)cls;
     InflateContext *ctx = (InflateContext *)jlong_to_ptr(addr);
     jint res;
+    if (!prepareInflateSetDictionary(env, ctx)) {
+        return;
+    }
     if (len >= 0 && len <= STRATUM_DICT_STACK_SIZE) {
         unsigned char stack_dict[STRATUM_DICT_STACK_SIZE];
         if (len > 0) {
             (*env)->GetByteArrayRegion(env, b, off, len, (jbyte *)stack_dict);
+            if ((*env)->ExceptionCheck(env)) {
+                return;
+            }
         }
-        res = inflateSetDictionary(&ctx->strm, (Bytef *)stack_dict, len);
+        res = inflateSetDictionary(&ctx->strm, (Bytef *)stack_dict, (uInt)len);
         checkSetDictionaryResult(env, ctx, res);
         return;
     }
     Bytef *buf = (*env)->GetPrimitiveArrayCritical(env, b, 0);
     if (buf == NULL) /* out of memory */
         return;
-    res = inflateSetDictionary(&ctx->strm, buf + off, len);
+    res = inflateSetDictionary(&ctx->strm, buf + off, (uInt)len);
     (*env)->ReleasePrimitiveArrayCritical(env, b, buf, 0);
     checkSetDictionaryResult(env, ctx, res);
 }
@@ -430,12 +499,16 @@ Java_java_util_zip_Inflater_setDictionaryBuffer(JNIEnv *env, jclass cls, jlong a
 {
     (void)cls;
     InflateContext *ctx = (InflateContext *)jlong_to_ptr(addr);
+    if (!prepareInflateSetDictionary(env, ctx)) {
+        return;
+    }
     Bytef *buf = (Bytef *)jlong_to_ptr(bufferAddr);
-    jint res = inflateSetDictionary(&ctx->strm, buf, len);
+    jint res = inflateSetDictionary(&ctx->strm, buf, (uInt)len);
     checkSetDictionaryResult(env, ctx, res);
 }
 
-static jint doInflateCore(InflateContext *ctx,
+static jint doInflateCore(JNIEnv *env,
+                          InflateContext *ctx,
                           jbyte *input, jint inputLen,
                           jbyte *output, jint outputLen,
                           int *used_libdeflate,
@@ -454,45 +527,67 @@ static jint doInflateCore(InflateContext *ctx,
 
 #ifdef STRATUM_USE_LIBDEFLATE
     if (!ctx->zlib_active && !ctx->has_dict && inputLen > 0 && outputLen > 0) {
-        if (ctx->ld_decomp == NULL) {
-            ctx->ld_decomp = libdeflate_alloc_decompressor();
-        }
-        if (ctx->ld_decomp != NULL) {
-            size_t actual_in = 0;
-            size_t actual_out = 0;
-            enum libdeflate_result ld_res;
-            if (ctx->nowrap) {
-                ld_res = libdeflate_deflate_decompress_ex(
-                    ctx->ld_decomp, input, (size_t)inputLen,
-                    output, (size_t)outputLen, &actual_in, &actual_out);
-            } else {
-                ld_res = libdeflate_zlib_decompress_ex(
-                    ctx->ld_decomp, input, (size_t)inputLen,
-                    output, (size_t)outputLen, &actual_in, &actual_out);
+        uint32_t pref_idx = oneshot_pool_index(env);
+        OneShotSlot *slot = acquire_oneshot_slot(pref_idx);
+        if (slot != NULL) {
+            if (slot->decomp == NULL) {
+                slot->decomp = libdeflate_alloc_decompressor();
             }
-            if (ld_res == LIBDEFLATE_SUCCESS) {
-                strm->total_in  = (uLong)actual_in;
-                strm->total_out = (uLong)actual_out;
-                strm->avail_in  = (uInt)(inputLen - (jint)actual_in);
-                strm->avail_out = (uInt)(outputLen - (jint)actual_out);
-                if (!ctx->nowrap && actual_in >= 6) {
-                    const unsigned char *p = (const unsigned char *)input + actual_in - 4;
-                    strm->adler = ((uLong)p[0] << 24) | ((uLong)p[1] << 16)
-                                | ((uLong)p[2] << 8)  | (uLong)p[3];
+            if (slot->decomp != NULL) {
+                size_t actual_in = 0;
+                size_t actual_out = 0;
+                enum libdeflate_result ld_res;
+                if (ctx->nowrap) {
+                    ld_res = libdeflate_deflate_decompress_ex(
+                        slot->decomp, input, (size_t)inputLen,
+                        output, (size_t)outputLen, &actual_in, &actual_out);
                 } else {
-                    strm->adler = 1L;
+                    ld_res = libdeflate_zlib_decompress_ex(
+                        slot->decomp, input, (size_t)inputLen,
+                        output, (size_t)outputLen, &actual_in, &actual_out);
                 }
-                ctx->ld_finished = 1;
-                *used_libdeflate = 1;
-                *ld_input_used = (jint)actual_in;
-                *ld_output_used = (jint)actual_out;
-                return Z_STREAM_END;
+                release_oneshot_slot(pref_idx, slot);
+                if (ld_res == LIBDEFLATE_SUCCESS) {
+                    strm->total_in  = (uLong)actual_in;
+                    strm->total_out = (uLong)actual_out;
+                    strm->avail_in  = (uInt)(inputLen - (jint)actual_in);
+                    strm->avail_out = (uInt)(outputLen - (jint)actual_out);
+                    if (!ctx->nowrap && actual_in >= 6) {
+                        const unsigned char *p = (const unsigned char *)input + actual_in - 4;
+                        strm->adler = ((uLong)p[0] << 24) | ((uLong)p[1] << 16)
+                                    | ((uLong)p[2] << 8)  | (uLong)p[3];
+                    } else {
+                        strm->adler = 1L;
+                    }
+                    ctx->ld_finished = 1;
+                    *used_libdeflate = 1;
+                    *ld_input_used = (jint)actual_in;
+                    *ld_output_used = (jint)actual_out;
+                    return Z_STREAM_END;
+                }
+            } else {
+                release_oneshot_slot(pref_idx, slot);
             }
             /* Streaming partial, FDICT, insufficient output, or corrupt data:
              * fall back cleanly to zlib-ng inflate() for full spec semantics. */
         }
     }
+#else
+    (void)env;
 #endif
+
+    /* Uninitialized stream with 0 input bytes makes zero progress; avoid
+     * allocating zlib-ng inflate state until actual input arrives. */
+    if (!ctx->strm_initialized && inputLen == 0) {
+        return Z_BUF_ERROR;
+    }
+
+    if (!ctx->strm_initialized) {
+        int init_ret = ensure_inflate_strm(ctx);
+        if (init_ret != Z_OK) {
+            return init_ret;
+        }
+    }
 
     strm->next_in   = (Bytef *)input;
     strm->next_out  = (Bytef *)output;
@@ -530,16 +625,16 @@ static jlong checkInflateStatus(JNIEnv *env, jobject this, InflateContext *ctx,
         finished = 1;
         /* fall through */
     case Z_OK:
-        inputUsed = inputLen - strm->avail_in;
-        outputUsed = outputLen - strm->avail_out;
+        inputUsed = inputLen - (jint)strm->avail_in;
+        outputUsed = outputLen - (jint)strm->avail_out;
         if (copyOutputBack && outputUsed > 0) {
             (*env)->SetByteArrayRegion(env, outputArray, outputOff, outputUsed, outputBuf);
         }
         break;
     case Z_NEED_DICT:
         needDict = 1;
-        inputUsed = inputLen - strm->avail_in;
-        outputUsed = outputLen - strm->avail_out;
+        inputUsed = inputLen - (jint)strm->avail_in;
+        outputUsed = outputLen - (jint)strm->avail_out;
         if (copyOutputBack && outputUsed > 0) {
             (*env)->SetByteArrayRegion(env, outputArray, outputOff, outputUsed, outputBuf);
         }
@@ -547,8 +642,8 @@ static jlong checkInflateStatus(JNIEnv *env, jobject this, InflateContext *ctx,
     case Z_BUF_ERROR:
         break;
     case Z_DATA_ERROR:
-        inputUsed = inputLen - strm->avail_in;
-        outputUsed = outputLen - strm->avail_out;
+        inputUsed = inputLen - (jint)strm->avail_in;
+        outputUsed = outputLen - (jint)strm->avail_out;
         if (copyOutputBack && outputUsed > 0) {
             (*env)->SetByteArrayRegion(env, outputArray, outputOff, outputUsed, outputBuf);
         }
@@ -595,7 +690,7 @@ Java_java_util_zip_Inflater_inflateBytesBytes(JNIEnv *env, jobject this, jlong a
         return 0L;
     }
 
-    ret = doInflateCore(ctx, input, inputLen, output, outputLen,
+    ret = doInflateCore(env, ctx, input, inputLen, output, outputLen,
                         &used_ld, &ld_in, &ld_out);
 
     if (out_crit) {
@@ -631,7 +726,7 @@ Java_java_util_zip_Inflater_inflateBytesBuffer(JNIEnv *env, jobject this, jlong 
     }
     output = (jbyte *)jlong_to_ptr(outputBuffer);
 
-    ret = doInflateCore(ctx, input, inputLen, output, outputLen,
+    ret = doInflateCore(env, ctx, input, inputLen, output, outputLen,
                         &used_ld, &ld_in, &ld_out);
 
     if (in_crit) {
@@ -664,7 +759,7 @@ Java_java_util_zip_Inflater_inflateBufferBytes(JNIEnv *env, jobject this, jlong 
         return 0L;
     }
 
-    ret = doInflateCore(ctx, input, inputLen, output, outputLen,
+    ret = doInflateCore(env, ctx, input, inputLen, output, outputLen,
                         &used_ld, &ld_in, &ld_out);
 
     if (out_crit) {
@@ -688,7 +783,7 @@ Java_java_util_zip_Inflater_inflateBufferBuffer(JNIEnv *env, jobject this, jlong
     jint ld_in = 0, ld_out = 0;
     jint ret;
 
-    ret = doInflateCore(ctx, input, inputLen, output, outputLen,
+    ret = doInflateCore(env, ctx, input, inputLen, output, outputLen,
                         &used_ld, &ld_in, &ld_out);
     return checkInflateStatus(env, this, ctx, inputLen, outputLen, ret,
                               used_ld, ld_in, ld_out,
@@ -791,21 +886,83 @@ Java_java_util_zip_Inflater_inflateRawOneShot0(JNIEnv *env, jclass cls,
 #endif
 }
 
-JNIEXPORT jint JNICALL
-Java_java_util_zip_Inflater_preadUpTo0(JNIEnv *env, jclass cls,
-                                       jint fd, jbyteArray dstArray,
-                                       jint dstOff, jint dstLen, jlong pos)
+JNIEXPORT jlong JNICALL
+Java_java_util_zip_Inflater_openReadHandle0(JNIEnv *env, jclass cls,
+                                            jlong origHandle, jstring path)
 {
     (void)cls;
 #ifdef _WIN32
-    (void)env;
-    (void)fd;
-    (void)dstArray;
-    (void)dstOff;
-    (void)dstLen;
-    (void)pos;
-    return -2;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (origHandle != -1 && origHandle != 0) {
+        HANDLE orig = (HANDLE)(intptr_t)origHandle;
+        if (orig != INVALID_HANDLE_VALUE && orig != NULL) {
+            h = ReOpenFile(orig,
+                           GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED);
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE && path != NULL) {
+        jsize len = (*env)->GetStringLength(env, path);
+        if (len > 0 && len <= 32767) {
+            const jchar *chars = (*env)->GetStringChars(env, path, NULL);
+            if (chars != NULL) {
+                WCHAR *wpath = (WCHAR *)malloc(((size_t)len + 1) * sizeof(WCHAR));
+                if (wpath != NULL) {
+                    memcpy(wpath, chars, (size_t)len * sizeof(WCHAR));
+                    wpath[len] = L'\0';
+                    h = CreateFileW(wpath,
+                                    GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL,
+                                    OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                                    NULL);
+                    free(wpath);
+                }
+                (*env)->ReleaseStringChars(env, path, chars);
+            }
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE || h == NULL) {
+        return (jlong)-1;
+    }
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        return (jlong)-1;
+    }
+    return (jlong)(intptr_t)h;
 #else
+    (void)env;
+    (void)origHandle;
+    (void)path;
+    return (jlong)-1;
+#endif
+}
+
+JNIEXPORT void JNICALL
+Java_java_util_zip_Inflater_closeReadHandle0(JNIEnv *env, jclass cls, jlong handle)
+{
+    (void)env;
+    (void)cls;
+#ifdef _WIN32
+    if (handle != -1 && handle != 0) {
+        HANDLE h = (HANDLE)(intptr_t)handle;
+        if (h != INVALID_HANDLE_VALUE && h != NULL) {
+            CloseHandle(h);
+        }
+    }
+#else
+    (void)handle;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_java_util_zip_Inflater_preadUpTo0(JNIEnv *env, jclass cls,
+                                       jlong handle, jbyteArray dstArray,
+                                       jint dstOff, jint dstLen, jlong pos)
+{
+    (void)cls;
     unsigned char stack_buf[STRATUM_STACK_BUF_SIZE];
     unsigned char *buf = NULL;
     unsigned char *heap_buf = NULL;
@@ -815,13 +972,31 @@ Java_java_util_zip_Inflater_preadUpTo0(JNIEnv *env, jclass cls,
 #endif
     jint total = 0;
 
-    if (fd < 0 || dstArray == NULL || dstOff < 0 || dstLen < 0 || pos < 0) {
+    if (dstArray == NULL || dstOff < 0 || dstLen < 0 || pos < 0) {
         return -1;
     }
     if (dstLen == 0) {
         return 0;
     }
     if (pos > INT64_MAX - (jlong)dstLen) {
+        return -1;
+    }
+
+#ifdef _WIN32
+    if (handle == -1 || handle == 0) {
+        return -1;
+    }
+    HANDLE h = (HANDLE)(intptr_t)handle;
+    if (h == INVALID_HANDLE_VALUE || h == NULL) {
+        return -1;
+    }
+    int is_temp_ev = 0;
+    HANDLE ev = win_get_thread_event(&is_temp_ev);
+    if (ev == NULL) {
+        return -1;
+    }
+#else
+    if (handle < 0 || handle > (jlong)INT_MAX) {
         return -1;
     }
     {
@@ -831,6 +1006,7 @@ Java_java_util_zip_Inflater_preadUpTo0(JNIEnv *env, jclass cls,
             return -1;
         }
     }
+#endif
 
     if (dstLen <= STRATUM_STACK_BUF_SIZE) {
         buf = stack_buf;
@@ -854,16 +1030,60 @@ Java_java_util_zip_Inflater_preadUpTo0(JNIEnv *env, jclass cls,
         if (buf == NULL) {
             heap_buf = (unsigned char *)malloc((size_t)dstLen);
             if (heap_buf == NULL) {
+#ifdef _WIN32
+                if (is_temp_ev) {
+                    CloseHandle(ev);
+                }
+#endif
                 return -1;
             }
             buf = heap_buf;
         }
     }
 
+#ifdef _WIN32
+    while (total < dstLen) {
+        OVERLAPPED ov;
+        DWORD bytesRead = 0;
+        uint64_t off = (uint64_t)pos + (uint64_t)total;
+        DWORD toRead = (DWORD)(dstLen - total);
+
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(off & 0xFFFFFFFFULL);
+        ov.OffsetHigh = (DWORD)(off >> 32);
+        ov.hEvent = ev;
+
+        if (!ReadFile(h, buf + (size_t)total, toRead, &bytesRead, &ov)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                if (!GetOverlappedResult(h, &ov, &bytesRead, TRUE)) {
+                    DWORD ovErr = GetLastError();
+                    if (ovErr == ERROR_HANDLE_EOF) {
+                        break;
+                    }
+                    total = -1;
+                    break;
+                }
+            } else if (err == ERROR_HANDLE_EOF) {
+                break;
+            } else {
+                total = -1;
+                break;
+            }
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        total += (jint)bytesRead;
+    }
+    if (is_temp_ev) {
+        CloseHandle(ev);
+    }
+#else
     while (total < dstLen) {
         ssize_t n;
         do {
-            n = STRATUM_PREAD((int)fd,
+            n = STRATUM_PREAD((int)handle,
                               buf + (size_t)total,
                               (size_t)(dstLen - total),
                               (STRATUM_OFF_T)(pos + (jlong)total));
@@ -878,6 +1098,7 @@ Java_java_util_zip_Inflater_preadUpTo0(JNIEnv *env, jclass cls,
         }
         total += (jint)n;
     }
+#endif
 
     if (total > 0) {
         (*env)->SetByteArrayRegion(env, dstArray, (jsize)dstOff, (jsize)total,
@@ -896,7 +1117,6 @@ Java_java_util_zip_Inflater_preadUpTo0(JNIEnv *env, jclass cls,
         free(heap_buf);
     }
     return total;
-#endif
 }
 
 JNIEXPORT jint JNICALL
@@ -912,7 +1132,7 @@ Java_java_util_zip_Inflater_reset(JNIEnv *env, jclass cls, jlong addr)
 {
     (void)cls;
     InflateContext *ctx = (InflateContext *)jlong_to_ptr(addr);
-    if (ctx->zlib_active || ctx->has_dict) {
+    if (ctx->strm_initialized) {
         if (inflateReset(&ctx->strm) != Z_OK) {
             JNU_ThrowInternalError(env, 0);
             return;
@@ -933,12 +1153,10 @@ Java_java_util_zip_Inflater_end(JNIEnv *env, jclass cls, jlong addr)
 {
     (void)cls;
     InflateContext *ctx = (InflateContext *)jlong_to_ptr(addr);
-    int res = inflateEnd(&ctx->strm);
-#ifdef STRATUM_USE_LIBDEFLATE
-    if (ctx->ld_decomp != NULL) {
-        libdeflate_free_decompressor(ctx->ld_decomp);
+    int res = Z_OK;
+    if (ctx->strm_initialized) {
+        res = inflateEnd(&ctx->strm);
     }
-#endif
     free(ctx->scratch_in);
     free(ctx->scratch_out);
     free(ctx);

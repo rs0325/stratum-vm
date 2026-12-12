@@ -55,6 +55,19 @@ public class GZIPOutputStream extends DeflaterOutputStream {
     // Represents the default "unknown" value for OS header, per RFC-1952
     private static final byte OS_UNKNOWN = (byte) 255;
 
+    private static final byte[] GZIP_HEADER = {
+        (byte) GZIP_MAGIC,        // Magic number (short)
+        (byte)(GZIP_MAGIC >> 8),  // Magic number (short)
+        Deflater.DEFLATED,        // Compression method (CM)
+        0,                        // Flags (FLG)
+        0,                        // Modification time MTIME (int)
+        0,                        // Modification time MTIME (int)
+        0,                        // Modification time MTIME (int)
+        0,                        // Modification time MTIME (int)
+        0,                        // Extra flags (XFLG)
+        OS_UNKNOWN                // Operating system (OS)
+    };
+
     /**
      * Creates a new output stream with the specified buffer size.
      *
@@ -188,18 +201,7 @@ public class GZIPOutputStream extends DeflaterOutputStream {
      * Writes GZIP member header.
      */
     private void writeHeader() throws IOException {
-        out.write(new byte[] {
-                      (byte) GZIP_MAGIC,        // Magic number (short)
-                      (byte)(GZIP_MAGIC >> 8),  // Magic number (short)
-                      Deflater.DEFLATED,        // Compression method (CM)
-                      0,                        // Flags (FLG)
-                      0,                        // Modification time MTIME (int)
-                      0,                        // Modification time MTIME (int)
-                      0,                        // Modification time MTIME (int)
-                      0,                        // Modification time MTIME (int)
-                      0,                        // Extra flags (XFLG)
-                      OS_UNKNOWN                // Operating system (OS)
-                  });
+        out.write(GZIP_HEADER);
     }
 
     /*
