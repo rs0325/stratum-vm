@@ -407,3 +407,41 @@ Benchmarked on the same ephemeral **`c3d-standard-8`** instance (AMD EPYC 9B14 G
 > **Empirical Tier C2 + C3 Takeaways:**
 > - **Generational Shenandoah (`JEP 404`)** achieved the **lowest MSPT across all tested collectors** on real 8 GB PaperMC 1.21.4 (**`6.79 ms`** 5s avg, **`5.3 / 4.5 / 7.1 ms`** final 10s — **-11.7% faster steady-state MSPT than Temurin G1** and **-17.2% faster than GenZGC**), while holding STW pauses to **`0.097 ms` avg / `0.794 ms` max (`-99.5%` total GC pause vs Temurin G1)** and booting **2.63 s faster than GenZGC**.
 > - **Compact Object Headers (`JEP 450`)** delivers **-10% to -18% live heap savings** across G1, Serial, GenZGC, and GenShen, cuts PaperMC G1 GC cycles by **-20% to -21%**, slashes GenShen max STW pauses by **-54% to -60%** (`0.321 ms` max at 8G, `0.832 ms` at 4G), improves GenZGC steady-state MSPT by **-7.8%** (`-23.8%` max spike), and accelerates `RecursiveLock + identityHashCode` by **+49–50%** across every collector via `UseObjectMonitorTable`. *(Note: because `JDK-8341553` disables the default non-COH CDS archive when `-XX:+UseCompactObjectHeaders` is active, cold early-warmup MSPT can be slightly higher unless a custom COH CDS archive is dumped via `-Xshare:dump -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders`.)*
+
+---
+
+## 13. Isolated GCP Zen 4: Tier C (JEP 475 + JEP 450 + JEP 404) Standard vs 2-Stage Minecraft `--lto --pgo` (Issue `#13`)
+
+Built and benchmarked end-to-end from identical commit (`stratum-21 @ 2f83cda72`, containing **JEP 475 + JEP 450 + JEP 404** and expanded 9-step [`scripts/pgo-train.sh`](../scripts/pgo-train.sh) covering G1, GenZGC, GenShen, Compact Object Headers, plus real PaperMC 1.21.4 sprints under both G1 and GenShen) on an ephemeral **`c3d-standard-8`** instance (AMD EPYC 9B14 Genoa Zen 4 / AVX-512, 8 vCPUs, 31 GiB RAM, Ubuntu 24.04 Linux 7.0.0-gcp).
+
+### 13.1 Build Footprint & JEP 475 C2 Compilation Speed (`-XX:+CITime`)
+
+| Variant | Build Time (8 vCPU) | `libjvm.so` Size | PGO Profile Files | 56-Class Warmup | C2 Compile Speed | C2 Compile Time (`Matcher`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin `21.0.13.1`** | — | 27.06 MB | — | 60.9 ms | 34,069 bytes/s | 0.237 s (`0.018 s`) |
+| **Stratum Tier C `std`** | 465 s (7m 45s) | 27.48 MB | — | **46.3 ms (-24.0%)** | 52,045 bytes/s (+52.8%) | **0.148 s** (`0.015 s`) |
+| **Stratum Tier C `--lto --pgo`** | 1,135 s (18m 55s) | **23.96 MB (-12.8%)** | **1,550 `.gcda`** | 47.0 ms (-22.8%) | **58,825 bytes/s (+72.7% vs Temurin, +13.0% vs `std`)** | 0.157 s (**`0.010 s`**) |
+
+### 13.2 Real PaperMC 1.21.4 Heavy 1,024-Chunk Server (`8G` Heap, `randomTickSpeed=60`, 320 AI Mobs)
+
+| Configuration | Build | Boot (`Done`) | Chunk Save | 5s Avg MSPT | Final 10s Avg/Min/Max MSPT | STW GC Pauses | Avg / p95 / Max STW Pause | Total STW GC |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | Upstream | 8.38 s (7.72 s) | 1.71 s | 7.91 ms | 6.4 / 5.5 / 10.4 ms | 25 | 23.32 / 28.29 / 203.81 ms | 583.00 ms |
+| **Stratum G1GC (JEP 475)** | `std` | 8.42 s (7.38 s) | **1.28 s** | 7.19 ms | 6.0 / 5.1 / 8.2 ms | 21 | 9.96 / 26.31 / 48.61 ms | 209.18 ms |
+| **Stratum G1GC (JEP 475)** | **`--lto --pgo`** | **8.13 s (7.11 s)** | 1.29 s | **7.14 ms (-9.7%)** | **5.8 / 5.0 / 7.1 ms (-31.7% max)** | 21 | **9.58 / 26.57 / 51.26 ms** | **201.16 ms (-65.5%)** |
+| **Stratum G1GC + COH (JEP 450)** | `std` | 8.41 s (7.34 s) | 1.43 s | 7.29 ms | 5.9 / 5.0 / 9.1 ms | **15** | 14.05 / 49.68 / 69.37 ms | 210.80 ms |
+| **Stratum G1GC + COH (JEP 450)** | **`--lto --pgo`** | **8.13 s (7.09 s)** | 1.36 s | **7.19 ms (-9.1%)** | **5.8 / 5.0 / 7.1 ms** | **15 (-40%)** | 16.86 / 49.39 / 119.16 ms | 252.91 ms |
+| **Stratum GenShen (JEP 404)** | `std` | 9.00 s (7.92 s) | 1.57 s | 7.75 ms | 5.6 / 4.7 / 11.6 ms | 36 | 0.091 / 0.182 / 0.661 ms | 3.27 ms |
+| **Stratum GenShen (JEP 404)** | **`--lto --pgo`** | **8.51 s (7.46 s)** | **1.40 s** | **7.74 ms** | 6.2 / 5.1 / 13.8 ms | 36 | **0.076 / 0.172 / 0.343 ms (-48% max)** | **2.73 ms (-99.5%)** |
+| **Stratum GenShen + COH** | `std` | 8.85 s (7.74 s) | 1.48 s | 9.33 ms | 6.9 / 6.0 / 13.3 ms | 32 | 0.085 / 0.283 / 0.350 ms | 2.72 ms |
+| **Stratum GenShen + COH** | **`--lto --pgo`** | **8.69 s (7.58 s)** | 1.45 s | **8.09 ms (-13.3%)** | **5.8 / 4.8 / 8.4 ms (-15.9%)** | 32 | **0.064 / 0.173 / 0.368 ms** | **2.05 ms (-99.65%)** |
+| **Stratum GenZGC** | `std` | 11.60 s (7.49 s) | 1.38 s | 9.00 ms | 7.0 / 5.8 / 15.3 ms | 44 | 0.010 / 0.014 / 0.025 ms | 0.46 ms |
+| **Stratum GenZGC** | **`--lto --pgo`** | **11.28 s (7.15 s)** | 1.37 s | **8.72 ms (-3.1%)** | **6.7 / 5.3 / 9.2 ms (-40% max)** | 44 | **0.008 / 0.011 / 0.018 ms** | **0.37 ms (-99.94%)** |
+| **Stratum GenZGC + COH** | `std` | 11.72 s (7.55 s) | **1.33 s** | 8.78 ms | 6.9 / 5.7 / 12.5 ms | 40 | 0.010 / 0.013 / 0.013 ms | 0.38 ms |
+| **Stratum GenZGC + COH** | **`--lto --pgo`** | **11.35 s (7.20 s)** | 1.38 s | 9.34 ms | 7.6 / 6.4 / 9.7 ms | **36** | **0.008 / 0.010 / 0.013 ms (13 µs max)** | **0.28 ms (-99.95%)** |
+
+> **Key Integrated Tier C + LTO/PGO Findings:**
+> - **C2 Compilation Speed Stacks Multiplicatively:** Combining **JEP 475** (`+52.8%`) with **2-stage Minecraft `--lto --pgo`** (`+13.0%`) reaches **`58,825 bytes/s` (+72.7% faster C2 compilation than Temurin 21)** while shrinking `libjvm.so` by **-12.8%** (`27.48 → 23.96 MB`).
+> - **Every Single Collector & COH Config Boots Faster with `--lto --pgo`:** `G1+COH` hits **`7.09 s`** Paper `Done` (`8.13 s` total, `-7.9%` vs Temurin), `GenShen` drops **`-0.49 s`** (`9.00 → 8.51 s`), and `GenZGC` drops **`-0.32 s`**.
+> - **Biggest `--lto --pgo` Leap on `GenShen + Compact Object Headers`:** PaperMC 1.21.4 `5s_avg` MSPT drops **-13.3%** (`9.33 → 8.09 ms`), steady-state 10s MSPT drops **-15.9%** (`6.9 → 5.8 ms`, max spike `-36.8%`), STW GC pauses drop to **`64 µs` avg / `2.05 ms` total (-99.65% vs Temurin)**, and `HighLoadStressBench` 8T `MC Tick Sim` GC time drops **-32.4%** (`145 → 98 ms`).
+> - **Peak PaperMC G1GC Throughput:** `--lto --pgo` G1GC delivers **`7.14 ms`** 5s avg (`-9.7%` vs Temurin `7.91 ms`), **`5.8 / 5.0 / 7.1 ms`** final 10s (`-31.7%` max spike), **`-65.5%` total GC pause**, and **`-24.6%` faster chunk save** (`1.71 → 1.29 s`).

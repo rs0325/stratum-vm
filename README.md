@@ -25,6 +25,7 @@ Measured on **AMD Ryzen 7 5700X (8C/16T)** across **Windows 11 x64** (vs Eclipse
 | **16T MC Tick Sim** (4-Way Poly + `ReduceAllocationMerges` + `atan2` + AVX2 VarShift) | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× faster, -62.5% alloc** |
 | **16T `DirectByteBuffer` Off-Heap Churn** (`@Contended` + lazy `calloc`) | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54× – 4.42× faster** |
 | **144 Hz / 240 Hz `parkNanos` Under CPU Load** (Windows 11) | +8.25 / +11.19 ms avg | **+0.18 / +0.33 ms avg** | **34× – 46× lower frame jitter** |
+| **Isolated GCP Zen 4 Paper 1.21.4 8G Tier C (`--lto --pgo`)** | 7.91 mspt / 583 ms GC / 34.1 KB/s C2 | **7.14 mspt (G1) / `64 µs` avg (GenShen+COH) / 58.8 KB/s C2** | **-9.7% MSPT, -99.65% GC, +72.7% C2** |
 | **Isolated GCP Zen 4 Paper 1.21.4 8G GenShenandoah (JEP 404)** | 7.08 mspt / 195.9 ms max GC | **6.79 mspt (`5.3 ms` 10s) / 0.79 ms max** | **Fastest MSPT (-11.7% 10s), -99.5% GC time** |
 | **JEP 450 Compact Object Headers (`+UseCompactObjectHeaders`)** | 66.6 MB (2M objs) / 19–25 G1 GCs | **56.9–59.5 MB / 15–20 G1 GCs / `0.32 ms` GenShen max** | **-10–18% heap, -21% GCs, +50% locked idHash** |
 | **Isolated GCP Zen 4 Paper 1.21.4 8G G1 (JEP 475 Late Barriers)** | 7.30 mspt / 184.5 ms max GC | **6.86 mspt / 39.4 ms max GC** | **-6.0% MSPT (-29.4% tail), +12.8% C2 speed** |

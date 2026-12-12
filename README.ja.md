@@ -25,6 +25,7 @@
 | **16 スレッド MC Tick 模擬**（4-Way 多態＋`ReduceAllocationMerges`＋`atan2`＋AVX2 可変シフト） | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× 高速化・ヒープ割当 -62.5%** |
 | **16 スレッド `DirectByteBuffer` オフヒープ確保**（`@Contended`＋遅延 `calloc`） | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54×〜4.42× 高速化** |
 | **CPU 飽和負荷下 144Hz / 240Hz `parkNanos` ジッタ**（Windows 11） | 平均 +8.25 / +11.19 ms | **平均 +0.18 / +0.33 ms** | **フレーム遅延 34×〜46× 低減** |
+| **GCP 隔離 Zen 4 Paper 1.21.4 8G Tier C（`--lto --pgo`）** | 7.91 mspt / GC 583 ms / C2 34.1 KB/s | **7.14 mspt (G1) / 平均 `64 µs` (GenShen+COH) / C2 58.8 KB/s** | **MSPT -9.7%・GC -99.65%・C2 +72.7%** |
 | **GCP 隔離 Zen 4 Paper 1.21.4 8G GenShenandoah（JEP 404）** | 7.08 mspt / 最大 GC 195.9 ms | **6.79 mspt（10s 5.3 ms）/ 最大 0.79 ms** | **最速 MSPT（10s -11.7%）・GC 累計 -99.5%** |
 | **JEP 450 Compact Object Headers（`+UseCompactObjectHeaders`）** | 66.6 MB（200万個）/ G1 19〜25回 | **56.9〜59.5 MB / G1 15〜20回 / GenShen 最大 0.32 ms** | **ヒープ -10〜18%・GC回数 -21%・ロック idHash +50%** |
 | **GCP 隔離 Zen 4 Paper 1.21.4 8G G1（JEP 475 遅延バリア）** | 7.30 mspt / 最大 GC 184.5 ms | **6.86 mspt / 最大 GC 39.4 ms** | **MSPT -6.0%（最大 -29.4%）・C2 速度 +12.8%** |
