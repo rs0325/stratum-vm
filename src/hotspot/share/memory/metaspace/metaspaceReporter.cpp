@@ -38,6 +38,7 @@
 #include "memory/metaspace/runningCounters.hpp"
 #include "memory/metaspace/virtualSpaceList.hpp"
 #include "memory/metaspaceUtils.hpp"
+#include "oops/compressedKlass.hpp"
 #include "runtime/os.hpp"
 
 namespace metaspace {
@@ -117,6 +118,9 @@ static void print_settings(outputStream* out, size_t scale) {
   out->cr();
   out->print_cr("CDS: %s", (UseSharedSpaces ? "on" : (DumpSharedSpaces ? "dump" : "off")));
   Settings::print_on(out);
+#ifdef _LP64
+  CompressedKlassPointers::print_mode(out);
+#endif
 }
 
 // This will print out a basic metaspace usage report but

@@ -1435,6 +1435,10 @@ void PSParallelCompact::summarize_spaces_quick()
 
 void PSParallelCompact::fill_dense_prefix_end(SpaceId id)
 {
+  if (MinObjAlignment >= (int)CollectedHeap::min_fill_size()) {
+    return;
+  }
+
   HeapWord* const dense_prefix_end = dense_prefix(id);
   const RegionData* region = _summary_data.addr_to_region_ptr(dense_prefix_end);
   const idx_t dense_prefix_bit = _mark_bitmap.addr_to_bit(dense_prefix_end);
