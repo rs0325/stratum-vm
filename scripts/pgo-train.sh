@@ -153,9 +153,9 @@ JVM_CLASSES_DIR="$(to_jvm_path "${CLASSES_DIR}")"
 JVM_STRATUM_SRC="$(to_jvm_path "${STRATUM_BENCH_SRC}")"
 JVM_HIGHLOAD_SRC="$(to_jvm_path "${HIGHLOAD_BENCH_SRC}")"
 
-TOTAL_STEPS=5
+TOTAL_STEPS=7
 if [[ -n "${PAPER_JAR}" ]]; then
-    TOTAL_STEPS=6
+    TOTAL_STEPS=9
 fi
 
 echo "=============================================================================="
@@ -205,20 +205,33 @@ echo "[pgo-train] [5/${TOTAL_STEPS}] HighLoadStressBench (-Xms1G -Xmx1G, server 
 "${JAVA}" -Xms1G -Xmx1G -XX:+UseZGC -XX:StratumProfile=server \
     -cp "${JVM_CLASSES_DIR}" HighLoadStressBench ${STRESS_ARGS[@]+"${STRESS_ARGS[@]}"}
 
+echo ""
+echo "[pgo-train] [6/${TOTAL_STEPS}] StratumBench (server profile + G1GC + JEP 450 Compact Object Headers)..."
+"${JAVA}" -Xms512m -Xmx1G -XX:+UseG1GC -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
+    -cp "${JVM_CLASSES_DIR}" StratumBench
+
+echo ""
+echo "[pgo-train] [7/${TOTAL_STEPS}] HighLoadStressBench (-Xms1G -Xmx1G, server profile + JEP 404 GenShen + JEP 450 COH)..."
+"${JAVA}" -Xms1G -Xmx1G -XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
+    -cp "${JVM_CLASSES_DIR}" HighLoadStressBench ${STRESS_ARGS[@]+"${STRESS_ARGS[@]}"}
+
 if [[ -n "${PAPER_JAR}" ]]; then
-    echo ""
-    echo "[pgo-train] [6/${TOTAL_STEPS}] Paper server quick-sprint (${PAPER_JAR}, max ${PAPER_SECONDS}s)..."
-    PAPER_DIR="${WORK_DIR}/paper-run"
-    PAPER_LOG="${PAPER_DIR}/paper-train.log"
-    PAPER_DONE_FLAG="${PAPER_DIR}/.paper-exited"
-    PAPER_PID_FILE="${PAPER_DIR}/.paper.pid"
-    mkdir -p "${PAPER_DIR}"
+    run_paper_sprint() {
+        local step_num="$1"
+        local label="$2"
+        shift 2
+        local gc_flags=("$@")
 
-    cat <<'EOF' > "${PAPER_DIR}/eula.txt"
-eula=true
-EOF
+        echo ""
+        echo "[pgo-train] [${step_num}/${TOTAL_STEPS}] Paper server quick-sprint [${label}] (${PAPER_JAR}, max ${PAPER_SECONDS}s)..."
+        local paper_dir="${WORK_DIR}/paper-run-${label}"
+        local paper_log="${paper_dir}/paper-train.log"
+        local paper_done="${paper_dir}/.paper-exited"
+        local paper_pid="${paper_dir}/.paper.pid"
+        mkdir -p "${paper_dir}"
 
-    cat <<'EOF' > "${PAPER_DIR}/server.properties"
+        echo "eula=true" > "${paper_dir}/eula.txt"
+        cat <<'EOF' > "${paper_dir}/server.properties"
 online-mode=false
 server-port=25599
 enable-rcon=false
@@ -229,63 +242,64 @@ spawn-protection=0
 motd=Stratum VM PGO Training
 EOF
 
-    JVM_PAPER_JAR="$(to_jvm_path "${PAPER_JAR}")"
+        local jvm_paper_jar
+        jvm_paper_jar="$(to_jvm_path "${PAPER_JAR}")"
 
-    # Pipe graceful 'stop' once Paper finishes booting ("Done (") + 10s of
-    # steady-state ticking (or when PAPER_SECONDS expires) so PGO runtimes
-    # (libgcov / pgort140.dll) flush profile counters cleanly on process exit.
-    (
-        waited=0
-        seen_done=false
-        while [[ ${waited} -lt ${PAPER_SECONDS} ]]; do
-            if [[ -f "${PAPER_DONE_FLAG}" ]]; then
+        (
+            waited=0
+            seen_done=false
+            while [[ ${waited} -lt ${PAPER_SECONDS} ]]; do
+                if [[ -f "${paper_done}" ]]; then
+                    exit 0
+                fi
+                if [[ -f "${paper_log}" ]] && grep -q 'Done (' "${paper_log}" 2>/dev/null; then
+                    seen_done=true
+                    sleep 10
+                    break
+                fi
+                sleep 1
+                waited=$((waited + 1))
+            done
+            if [[ -f "${paper_done}" ]]; then
                 exit 0
             fi
-            if [[ -f "${PAPER_LOG}" ]] && grep -q 'Done (' "${PAPER_LOG}" 2>/dev/null; then
-                seen_done=true
-                sleep 10
-                break
+            if [[ "${seen_done}" == true ]]; then
+                echo "[pgo-train] Paper [${label}] boot complete; sending graceful 'stop'..." >&2
+            else
+                echo "[pgo-train] Paper [${label}] reached ${PAPER_SECONDS}s limit; sending 'stop'..." >&2
             fi
-            sleep 1
-            waited=$((waited + 1))
-        done
-        if [[ -f "${PAPER_DONE_FLAG}" ]]; then
-            exit 0
+            printf 'stop\n'
+            shutdown_waited=0
+            while [[ ${shutdown_waited} -lt 30 && ! -f "${paper_done}" ]]; do
+                sleep 1
+                shutdown_waited=$((shutdown_waited + 1))
+            done
+            if [[ ! -f "${paper_done}" && -f "${paper_pid}" ]]; then
+                echo "[pgo-train] Paper [${label}] did not stop within 30s; sending SIGTERM..." >&2
+                kill -TERM "$(cat "${paper_pid}")" 2>/dev/null || true
+            fi
+        ) | (
+            cd "${paper_dir}"
+            rc=0
+            "${JAVA}" -Xms1G -Xmx2G "${gc_flags[@]}" -XX:StratumProfile=server \
+                -jar "${jvm_paper_jar}" --nogui > "${paper_log}" 2>&1 &
+            java_pid=$!
+            echo "${java_pid}" > "${paper_pid}"
+            wait "${java_pid}" || rc=$?
+            touch "${paper_done}"
+            exit "${rc}"
+        ) || {
+            echo "WARNING: Paper [${label}] quick-sprint exited with non-zero status; last 30 log lines:" >&2
+            tail -n 30 "${paper_log}" >&2 || true
+        }
+
+        if [[ -f "${paper_log}" ]]; then
+            grep -E '(Done \(|Stopping server|Closing Server)' "${paper_log}" || true
         fi
-        if [[ "${seen_done}" == true ]]; then
-            echo "[pgo-train] Paper boot complete; sending graceful 'stop'..." >&2
-        else
-            echo "[pgo-train] Paper sprint reached ${PAPER_SECONDS}s limit; sending 'stop'..." >&2
-        fi
-        printf 'stop\n'
-        # Bound shutdown wait to 30s so a wedged server cannot hang PGO training.
-        shutdown_waited=0
-        while [[ ${shutdown_waited} -lt 30 && ! -f "${PAPER_DONE_FLAG}" ]]; do
-            sleep 1
-            shutdown_waited=$((shutdown_waited + 1))
-        done
-        if [[ ! -f "${PAPER_DONE_FLAG}" && -f "${PAPER_PID_FILE}" ]]; then
-            echo "[pgo-train] Paper did not stop within 30s; sending SIGTERM..." >&2
-            kill -TERM "$(cat "${PAPER_PID_FILE}")" 2>/dev/null || true
-        fi
-    ) | (
-        cd "${PAPER_DIR}"
-        rc=0
-        "${JAVA}" -Xms1G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server \
-            -jar "${JVM_PAPER_JAR}" --nogui > "${PAPER_LOG}" 2>&1 &
-        java_pid=$!
-        echo "${java_pid}" > "${PAPER_PID_FILE}"
-        wait "${java_pid}" || rc=$?
-        touch "${PAPER_DONE_FLAG}"
-        exit "${rc}"
-    ) || {
-        echo "WARNING: Paper quick-sprint exited with non-zero status; last 30 log lines:" >&2
-        tail -n 30 "${PAPER_LOG}" >&2 || true
     }
 
-    if [[ -f "${PAPER_LOG}" ]]; then
-        grep -E '(Done \(|Stopping server|Closing Server)' "${PAPER_LOG}" || true
-    fi
+    run_paper_sprint 8 "g1" -XX:+UseG1GC
+    run_paper_sprint 9 "genshen" -XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational
 fi
 
 echo ""
