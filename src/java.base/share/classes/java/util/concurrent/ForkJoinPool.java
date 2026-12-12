@@ -859,11 +859,6 @@ public class ForkJoinPool extends AbstractExecutorService {
     static final long TIMEOUT_SLOP = 20L;
 
     /**
-     * Spin limit for deactivation and queue rechecks
-     */
-    static final int SPIN_WAITS = 1 << 7;
-
-    /**
      * The default value for common pool maxSpares.  Overridable using
      * the "java.util.concurrent.ForkJoinPool.common.maximumSpares"
      * system property.  The default value is far in excess of normal
@@ -1073,20 +1068,17 @@ public class ForkJoinPool extends AbstractExecutorService {
         private static final Unsafe U;
         private static final long ACCESS;
         private static final long PHASE;
-        private static final long BASE;
         private static final long ABASE;
         private static final int  ASHIFT;
 
-        static long slotOffset(int i) {
-            return ((long)i << ASHIFT) + ABASE;
-        }
         static ForkJoinTask<?> getAndClearSlot(ForkJoinTask<?>[] a, int i) {
             return (ForkJoinTask<?>)
-                U.getAndSetReference(a, slotOffset(i), null);
+                U.getAndSetReference(a, ((long)i << ASHIFT) + ABASE, null);
         }
         static boolean casSlotToNull(ForkJoinTask<?>[] a, int i,
                                      ForkJoinTask<?> c) {
-            return U.compareAndSetReference(a, slotOffset(i), c, null);
+            return U.compareAndSetReference(a, ((long)i << ASHIFT) + ABASE,
+                                            c, null);
         }
         final void forcePhaseActive() {    // clear sign bit
             U.getAndBitwiseAndInt(this, PHASE, 0x7fffffff);
@@ -1186,8 +1178,10 @@ public class ForkJoinPool extends AbstractExecutorService {
                         break;
                     }
                     else {
-                        while (b == (b = U.getIntAcquire(this, BASE)))
+                        while (b == (b = base)) {
+                            U.loadFence();
                             Thread.onSpinWait(); // spin to reduce memory traffic
+                        }
                     }
                 } while (p - b > 0);
                 U.storeStoreFence(); // for timely index updates
@@ -1252,28 +1246,54 @@ public class ForkJoinPool extends AbstractExecutorService {
          * @param pool if nonnull, pool to signal if more tasks exist
          */
         final ForkJoinTask<?> poll(ForkJoinPool pool) {
-            for (int pb = -1, b; ; pb = b) {       // track progress
-                ForkJoinTask<?> t; int cap, nb; long k; ForkJoinTask<?>[] a;
+            for (int b = base;;) {
+                int cap; ForkJoinTask<?>[] a;
                 if ((a = array) == null || (cap = a.length) <= 0)
-                    break;                         // currently impossible
-                t = (ForkJoinTask<?>)U.getReferenceAcquire(
-                    a, k = slotOffset((cap - 1) & (b = base)));
-                Object u = U.getReference(         // next slot
-                    a, slotOffset((cap - 1) & (nb = b + 1)));
-                if (base != b)                     // inconsistent
+                    break;                        // currently impossible
+                int k = (cap - 1) & b, nb = b + 1, nk = (cap - 1) & nb;
+                ForkJoinTask<?> t = a[k];
+                U.loadFence();                    // for re-reads
+                if (b != (b = base))              // inconsistent
                     ;
-                else if (t == null) {
-                    if (u == null && array == a && top - b <= 0)
-                        break;                     // empty
-                    if (pb == b)
-                        Thread.onSpinWait();       // stalled
-                }
-                else if (U.compareAndSetReference(a, k, t, null)) {
+                else if (t != null && casSlotToNull(a, k, t)) {
                     base = nb;
                     U.storeFence();
-                    if (pool != null && a[(cap - 1) & nb] != null)
-                        pool.signalWork();         // propagate
+                    if (pool != null && a[nk] != null)
+                        pool.signalWork();        // propagate
                     return t;
+                }
+                else if (array != a || a[k] != null)
+                    ;                             // stale
+                else if (a[nk] == null && top - b <= 0)
+                    break;                        // empty
+            }
+            return null;
+        }
+
+        /**
+         * Tries to poll next task in FIFO order, failing on
+         * contention or stalls. Used only by topLevelExec to repoll
+         * from the queue obtained from pool.scan.
+         */
+        final ForkJoinTask<?> tryPoll() {
+            int b = base, cap; ForkJoinTask<?>[] a;
+            if ((a = array) != null && (cap = a.length) > 0) {
+                for (;;) {
+                    int k = (cap - 1) & b, nb = b + 1;
+                    ForkJoinTask<?> t = a[k];
+                    U.loadFence();                // for re-reads
+                    if (b != (b = base))
+                        ;                         // inconsistent
+                    else if (t != null) {
+                        if (casSlotToNull(a, k, t)) {
+                            base = nb;
+                            U.storeStoreFence();
+                            return t;
+                        }
+                        break;                   // contended
+                    }
+                    else if (a[k] == null)
+                        break;                   // empty or stalled
                 }
             }
             return null;
@@ -1283,13 +1303,19 @@ public class ForkJoinPool extends AbstractExecutorService {
 
         /**
          * Runs the given (stolen) task if nonnull, as well as
-         * remaining local tasks.
+         * remaining local tasks and/or others available from its
+         * source queue, if any.
          */
-        final void topLevelExec(ForkJoinTask<?> task, int fifo, int cfg) {
+        final void topLevelExec(ForkJoinTask<?> task, WorkQueue src) {
+            int cfg = config, fifo = cfg & FIFO, nstolen = 1;
             while (task != null) {
                 task.doExec();
-                task = nextLocalTask(fifo);
+                if ((task = nextLocalTask(fifo)) == null &&
+                    src != null && (task = src.tryPoll()) != null)
+                    ++nstolen;
             }
+            nsteals += nstolen;
+            source = 0;
             if ((cfg & CLEAR_TLS) != 0)
                 ThreadLocalRandom.eraseThreadLocals(Thread.currentThread());
         }
@@ -1384,29 +1410,29 @@ public class ForkJoinPool extends AbstractExecutorService {
         final void helpAsyncBlocker(ManagedBlocker blocker) {
             if (blocker != null) {
                 for (;;) {
-                    ForkJoinTask<?> t; ForkJoinTask<?>[] a; int b, cap; long k;
-                    if ((a = array) == null || (cap = a.length) <= 0 ||
-                        (b = base) == top)
+                    int b = base, cap; ForkJoinTask<?>[] a;
+                    if ((a = array) == null || (cap = a.length) <= 0 || b == top)
                         break;
-                    t = (ForkJoinTask<?>)U.getReferenceAcquire(
-                        a, k = slotOffset((cap - 1) & b));
+                    int k = (cap - 1) & b, nb = b + 1, nk = (cap - 1) & nb;
+                    ForkJoinTask<?> t = a[k];
+                    U.loadFence();                     // for re-reads
                     if (base != b)
                         ;
                     else if (blocker.isReleasable())
                         break;
-                    else if (U.getReference(a, k) != t)
+                    else if (a[k] != t)
                         ;
                     else if (t != null) {
                         if (!(t instanceof CompletableFuture
                               .AsynchronousCompletionTask))
                             break;
-                        else if (U.compareAndSetReference(a, k, t, null)) {
-                            base = b + 1;
+                        else if (casSlotToNull(a, k, t)) {
+                            base = nb;
                             U.storeStoreFence();
                             t.doExec();
                         }
                     }
-                    else if (a[(cap - 1) & (b + 1)] == null)
+                    else if (a[nk] == null)
                         break;
                 }
             }
@@ -1437,7 +1463,6 @@ public class ForkJoinPool extends AbstractExecutorService {
             Class<WorkQueue> klass = WorkQueue.class;
             ACCESS = U.objectFieldOffset(klass, "access");
             PHASE = U.objectFieldOffset(klass, "phase");
-            BASE = U.objectFieldOffset(klass, "base");
             Class<ForkJoinTask[]> aklass = ForkJoinTask[].class;
             ABASE = U.arrayBaseOffset(aklass);
             int scale = U.arrayIndexScale(aklass);
@@ -1777,67 +1802,52 @@ public class ForkJoinPool extends AbstractExecutorService {
      */
     final void runWorker(WorkQueue w) {
         if (w != null) {                        // skip on failed init
-            int r = w.stackPred;                // use seed from registerWorker
-            int cfg = w.config, fifo = cfg & FIFO, nsteals = 0, src = -1;
-            for (;;) {
-                WorkQueue[] qs;
+            int r = w.stackPred, src = 0;       // use seed from registerWorker
+            do {
                 r ^= r << 13; r ^= r >>> 17; r ^= r << 5; // xorshift
-                if (runState < 0 || (qs = queues) == null)
-                    break;
-                int n = qs.length, i = r, step = (r >>> 16) | 1;
-                boolean rescan = false;
-                scan: for (int l = n; l > 0; --l, i += step) { // scan queues
-                    int j, cap; WorkQueue q; ForkJoinTask<?>[] a;
-                    if ((q = qs[j = i & (n - 1)]) != null &&
-                        (a = q.array) != null && (cap = a.length) > 0) {
-                        for (int m = cap - 1, pb = -1, b = q.base;;) {
-                            ForkJoinTask<?> t; long k;
-                            t = (ForkJoinTask<?>)U.getReferenceAcquire(
-                                a, k = WorkQueue.slotOffset(m & b));
-                            if (b != (b = q.base) || t == null ||
-                                !U.compareAndSetReference(a, k, t, null)) {
-                                if (a[b & m] == null) {
-                                    if (rescan)           // end of run
-                                        break scan;
-                                    if (a[(b + 1) & m] == null &&
-                                        a[(b + 2) & m] == null) {
-                                        if (q.array != a) {
-                                            rescan = true; // resized; reorder scan
-                                            break scan;
-                                        }
-                                        break;            // probably empty
-                                    }
-                                    if (pb == (pb = b)) { // track progress
-                                        rescan = true;    // stalled; reorder scan
-                                        break scan;
-                                    }
-                                }
-                            }
-                            else {
-                                boolean propagate;
-                                int nb = q.base = b + 1;
-                                w.nsteals = ++nsteals;
-                                w.source = j | SRC;       // volatile
-                                rescan = true;
-                                if (propagate = (src != (src = j) &&
-                                                 a[nb & m] != null))
-                                    signalWork();
-                                w.topLevelExec(t, fifo, cfg);
-                                if ((b = q.base) != nb && !propagate)
-                                    break scan;           // reduce interference
-                            }
-                        }
-                    }
-                }
-                if (!rescan) {
-                    w.source = 0;
-                    if (awaitWork(w) < 0)
-                        break;
-                    src = -1;                             // re-enable propagation
-                }
-            }
+            } while ((src = scan(w, src, r)) >= 0 ||
+                     (src = awaitWork(w)) == 0);
             w.access = STOP;                    // record normal termination
         }
+    }
+
+    /**
+     * Scans for and if found executes top-level tasks: Tries to poll
+     * each queue starting at a random index with random stride,
+     * returning source id or retry indicator.
+     *
+     * @param w caller's WorkQueue
+     * @param prevSrc the two previous queues (if nonzero) stolen from in current phase, packed as int
+     * @param r random seed
+     * @return the next prevSrc value to use, or negative if none found
+     */
+    private int scan(WorkQueue w, int prevSrc, int r) {
+        WorkQueue[] qs = queues;
+        int n = (w == null || qs == null) ? 0 : qs.length;
+        for (int step = (r >>> 16) | 1, i = n; i > 0; --i, r += step) {
+            int j, cap; WorkQueue q; ForkJoinTask<?>[] a;
+            if ((q = qs[j = r & (n - 1)]) != null &&
+                (a = q.array) != null && (cap = a.length) > 0) {
+                int src = j | SRC, b = q.base;
+                int k = (cap - 1) & b, nb = b + 1, nk = (cap - 1) & nb;
+                ForkJoinTask<?> t = a[k];
+                U.loadFence();                  // for re-reads
+                if (q.base != b)                // inconsistent
+                    return prevSrc;
+                else if (t != null && WorkQueue.casSlotToNull(a, k, t)) {
+                    q.base = nb;
+                    w.source = src;
+                    if (src + (src << SWIDTH) != prevSrc &&
+                        q.base == nb && a[nk] != null)
+                        signalWork();           // propagate at most twice/run
+                    w.topLevelExec(t, q);
+                    return src + (prevSrc << SWIDTH);
+                }
+                else if (q.array != a || a[k] != null || a[nk] != null)
+                    return prevSrc;             // revisit
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1848,48 +1858,28 @@ public class ForkJoinPool extends AbstractExecutorService {
     private int awaitWork(WorkQueue w) {
         if (w == null)
             return -1;                           // currently impossible
-        int prevPhase = w.phase;
-        int p = (prevPhase + SS_SEQ) & ~INACTIVE; // advance phase
+        int p = (w.phase + SS_SEQ) & ~INACTIVE;  // advance phase
         boolean idle = false;                    // true if possibly quiescent
         if (runState < 0)
             return -1;                           // terminating
-        long sp = p & SP_MASK, pc = ctl;
-        long qc = ((pc - RC_UNIT) & UC_MASK) | sp;
-        int pred = w.stackPred = (int)pc;        // set ctl stack link
+        long sp = p & SP_MASK, pc = ctl, qc;
         w.phase = p | INACTIVE;
-        if (!compareAndSetCtl(pc, qc)) {         // try to enqueue
-            w.phase = prevPhase;                 // back out on possible signal
-            return 0;
-        }
-        int ac = (short)(qc >>> RC_SHIFT), n;
-        if (ac <= 0) {
+        do {                                     // enqueue
+            w.stackPred = (int)pc;               // set ctl stack link
+        } while (pc != (pc = compareAndExchangeCtl(
+                            pc, qc = ((pc - RC_UNIT) & UC_MASK) | sp)));
+        if ((qc & RC_MASK) <= 0L) {
             if (hasTasks(true) && (w.phase >= 0 || reactivate() == w))
                 return 0;                        // check for stragglers
             if (runState != 0 && tryTerminate(false, false))
                 return -1;                       // quiescent termination
             idle = true;
         }
-        WorkQueue[] qs;
-        if ((qs = queues) != null && (n = qs.length) > 0) {
-            int prechecks = Math.min(ac, 2);     // reactivation threshold
-            for (int k = Math.max(n << 2, SPIN_WAITS << 1);;) {
-                WorkQueue q; int cap; ForkJoinTask<?>[] a; long c;
-                if (w.phase >= 0)
-                    return 0;
-                if (--k < 0)
-                    break;
-                if ((q = qs[k & (n - 1)]) == null)
-                    Thread.onSpinWait();
-                else if ((a = q.array) != null && (cap = a.length) > 0 &&
-                         a[q.base & (cap - 1)] != null && --prechecks < 0 &&
-                         (int)(c = ctl) == p &&
-                         compareAndSetCtl(c, (pred & SP_MASK) | ((c + RC_UNIT) & UC_MASK))) {
-                    w.phase = p;
-                    return 0;
-                }
-            }
-        }
-        if (w.phase < 0) {
+        WorkQueue[] qs = queues; // spin for expected #accesses in scan+signal
+        int spins = ((qs == null) ? 0 : ((qs.length & SMASK) << 1)) | 0xf;
+        while ((p = w.phase) < 0 && --spins > 0)
+            Thread.onSpinWait();
+        if (p < 0) {
             long deadline = idle ? keepAlive + System.currentTimeMillis() : 0L;
             LockSupport.setCurrentBlocker(this);
             for (;;) {                           // await signal or termination
@@ -2052,9 +2042,9 @@ public class ForkJoinPool extends AbstractExecutorService {
                     (cap = a.length) > 0) {
                     for (int src = j | SRC;;) {
                         int sq = q.source, b = q.base;
-                        int nb = b + 1;
-                        long k = WorkQueue.slotOffset((cap - 1) & b);
-                        ForkJoinTask<?> t = (ForkJoinTask<?>)U.getReferenceAcquire(a, k);
+                        int k = (cap - 1) & b, nb = b + 1;
+                        ForkJoinTask<?> t = a[k];
+                        U.loadFence();                // for re-reads
                         boolean eligible = true;      // check steal chain
                         for (int d = n, v = sq;;) {   // may be cyclic; bound
                             WorkQueue p;
@@ -2071,7 +2061,7 @@ public class ForkJoinPool extends AbstractExecutorService {
                         else if ((s = task.status) < 0)
                             return s;                  // recheck before taking
                         else if (t == null) {
-                            if (U.getReference(a, k) == null) {
+                            if (a[k] == null) {
                                 if (!rescan && eligible &&
                                     (q.array != a || q.top != b))
                                     rescan = true;     // resized or stalled
@@ -2080,7 +2070,7 @@ public class ForkJoinPool extends AbstractExecutorService {
                         }
                         else if (t != task && !eligible)
                             break;
-                        else if (U.compareAndSetReference(a, k, t, null)) {
+                        else if (WorkQueue.casSlotToNull(a, k, t)) {
                             q.base = nb;
                             w.source = src;
                             t.doExec();
@@ -2126,15 +2116,15 @@ public class ForkJoinPool extends AbstractExecutorService {
                 if ((q = qs[j = r & m]) != null && (a = q.array) != null &&
                     (cap = a.length) > 0) {
                     poll: for (int src = j | SRC, b = q.base;;) {
-                        int nb = b + 1;
-                        long k = WorkQueue.slotOffset((cap - 1) & b);
-                        ForkJoinTask<?> t = (ForkJoinTask<?>)U.getReferenceAcquire(a, k);
+                        int k = (cap - 1) & b, nb = b + 1;
+                        ForkJoinTask<?> t = a[k];
+                        U.loadFence();                // for re-reads
                         if (b != (b = q.base))
                             ;                         // stale
                         else if ((s = task.status) < 0)
                             return s;                 // recheck before taking
                         else if (t == null) {
-                            if (U.getReference(a, k) == null) {
+                            if (a[k] == null) {
                                 if (!rescan &&        // resized or stalled
                                     (q.array != a || q.top != b))
                                     rescan = true;
@@ -2149,7 +2139,7 @@ public class ForkJoinPool extends AbstractExecutorService {
                                 else if ((f = f.completer) == null)
                                     break poll;       // ineligible
                             }
-                            if (U.compareAndSetReference(a, k, t, null)) {
+                            if (WorkQueue.casSlotToNull(a, k, t)) {
                                 q.base = nb;
                                 w.source = src;
                                 t.doExec();
@@ -2201,10 +2191,10 @@ public class ForkJoinPool extends AbstractExecutorService {
                         int b = q.base, cap;
                         if (a == null || (cap = a.length) <= 0)
                             break;
-                        int nb = b + 1, nk = (cap - 1) & nb;
-                        long k = WorkQueue.slotOffset((cap - 1) & b);
-                        ForkJoinTask<?> t = (ForkJoinTask<?>)U.getReferenceAcquire(a, k);
-                        if (q.base != b || q.array != a || U.getReference(a, k) != t)
+                        int k = (cap - 1) & b, nb = b + 1, nk = (cap - 1) & nb;
+                        ForkJoinTask<?> t = a[k];
+                        U.loadFence();      // for re-reads
+                        if (q.base != b || q.array != a || a[k] != t)
                             ;
                         else if (t == null) {
                             if (!rescan) {
@@ -2218,7 +2208,7 @@ public class ForkJoinPool extends AbstractExecutorService {
                         }
                         else if (phase < 0) // reactivate before taking
                             w.phase = phase = activePhase;
-                        else if (U.compareAndSetReference(a, k, t, null)) {
+                        else if (WorkQueue.casSlotToNull(a, k, t)) {
                             q.base = nb;
                             w.source = src;
                             t.doExec();

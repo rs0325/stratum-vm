@@ -424,7 +424,7 @@ Java_java_util_zip_Inflater_init(JNIEnv *env, jclass cls, jboolean nowrap)
 
     ctx->nowrap = nowrap ? 1 : 0;
     ctx->strm_initialized = 0;
-    ctx->strm.adler = 1L;
+    ctx->strm.adler = nowrap ? 0L : 1L;
     return ptr_to_jlong(ctx);
 }
 
@@ -557,7 +557,7 @@ static jint doInflateCore(JNIEnv *env,
                         strm->adler = ((uLong)p[0] << 24) | ((uLong)p[1] << 16)
                                     | ((uLong)p[2] << 8)  | (uLong)p[3];
                     } else {
-                        strm->adler = 1L;
+                        strm->adler = ctx->nowrap ? 0L : 1L;
                     }
                     ctx->ld_finished = 1;
                     *used_libdeflate = 1;
@@ -1141,7 +1141,7 @@ Java_java_util_zip_Inflater_reset(JNIEnv *env, jclass cls, jlong addr)
     ctx->zlib_active = 0;
     ctx->ld_finished = 0;
     ctx->has_dict = 0;
-    ctx->strm.adler = 1L;
+    ctx->strm.adler = ctx->nowrap ? 0L : 1L;
     ctx->strm.total_in = 0;
     ctx->strm.total_out = 0;
     ctx->strm.avail_in = 0;

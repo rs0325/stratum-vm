@@ -206,13 +206,13 @@ echo "[pgo-train] [5/${TOTAL_STEPS}] HighLoadStressBench (-Xms1G -Xmx1G, server 
     -cp "${JVM_CLASSES_DIR}" HighLoadStressBench ${STRESS_ARGS[@]+"${STRESS_ARGS[@]}"}
 
 echo ""
-echo "[pgo-train] [6/${TOTAL_STEPS}] StratumBench (server profile + G1GC + JEP 450 Compact Object Headers)..."
-"${JAVA}" -Xms512m -Xmx1G -XX:+UseG1GC -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
+echo "[pgo-train] [6/${TOTAL_STEPS}] StratumBench (server profile + G1GC + JEP 519 Compact Object Headers)..."
+"${JAVA}" -Xms512m -Xmx1G -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
     -cp "${JVM_CLASSES_DIR}" StratumBench
 
 echo ""
-echo "[pgo-train] [7/${TOTAL_STEPS}] HighLoadStressBench (-Xms1G -Xmx1G, server profile + JEP 404 GenShen + JEP 450 COH)..."
-"${JAVA}" -Xms1G -Xmx1G -XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
+echo "[pgo-train] [7/${TOTAL_STEPS}] HighLoadStressBench (-Xms1G -Xmx1G, server profile + JEP 521 GenShen + JEP 519 COH)..."
+"${JAVA}" -Xms1G -Xmx1G -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
     -cp "${JVM_CLASSES_DIR}" HighLoadStressBench ${STRESS_ARGS[@]+"${STRESS_ARGS[@]}"}
 
 if [[ -n "${PAPER_JAR}" ]]; then
@@ -299,7 +299,7 @@ EOF
     }
 
     run_paper_sprint 8 "g1" -XX:+UseG1GC
-    run_paper_sprint 9 "genshen" -XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational
+    run_paper_sprint 9 "genshen" -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational
 fi
 
 echo ""
