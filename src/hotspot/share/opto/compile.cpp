@@ -2406,6 +2406,75 @@ void Compile::Optimize() {
 
   if (failing())  return;
 
+  // Conditional bounded post-loop / post-CCP Escape Analysis pass.
+  // Loop unrolling, loop unswitching, split-if, and PhaseCCP may expose
+  // allocations and locks that were previously blocked by non-constant array
+  // indices, invariant escape branches, or dead escape paths.
+  // Gated on do_iterative_escape_analysis() so retry_no_iterative_escape_analysis()
+  // always makes progress in C2Compiler::compile_method().
+  if (PostLoopEscapeAnalysis &&
+      do_escape_analysis() &&
+      do_iterative_escape_analysis() &&
+      macro_count() > 0 &&
+      live_nodes() < (max_node_limit() / 2) &&
+      ConnectionGraph::has_candidates(this)) {
+    int mcount_before_post_ea = macro_count();
+    bool progress;
+    int post_ea_iters = 0;
+    const int max_post_ea_iters = 2;
+    do {
+      ConnectionGraph* old_congraph = congraph();
+      ConnectionGraph::do_analysis(this, &igvn);
+
+      if (failing())  return;
+
+      int mcount = macro_count(); // Record number of allocations and locks before IGVN
+
+      // Optimize out field loads from scalar replaceable allocations and drain
+      // any nodes pushed onto IGVN worklist during ConnectionGraph construction.
+      igvn.optimize();
+      print_method(PHASE_ITER_GVN_AFTER_EA, 2);
+
+      if (failing())  return;
+
+      if (congraph() != old_congraph && congraph() != nullptr && macro_count() > 0) {
+        TracePhase tp("macroEliminate", &timers[_t_macroEliminate]);
+        PhaseMacroExpand mexp(igvn);
+        mexp.eliminate_macro_nodes();
+        if (failing())  return;
+
+        igvn.set_delay_transform(false);
+        igvn.optimize();
+        print_method(PHASE_ITER_GVN_AFTER_ELIMINATION, 2);
+        if (failing())  return;
+      }
+
+      if (congraph() != old_congraph) {
+        ConnectionGraph::verify_ram_nodes(this, root());
+        if (failing())  return;
+      }
+
+      post_ea_iters++;
+      progress = (post_ea_iters < max_post_ea_iters) &&
+                 (macro_count() < mcount) &&
+                 (live_nodes() < (max_node_limit() / 2)) &&
+                 ConnectionGraph::has_candidates(this);
+    } while (progress);
+
+    // If post-loop EA eliminated allocations/locks inside loops, give loop
+    // optimizations another opportunity to simplify/unroll/vectorize the
+    // resulting allocation-free loop bodies.
+    if (macro_count() < mcount_before_post_ea &&
+        has_loops() &&
+        _loop_opts_cnt > 0) {
+      set_major_progress();
+      if (!optimize_loops(igvn, LoopOptsDefault)) {
+        return;
+      }
+      if (failing())  return;
+    }
+  }
+
   C->clear_major_progress(); // ensure that major progress is now clear
 
   process_for_post_loop_opts_igvn(igvn);

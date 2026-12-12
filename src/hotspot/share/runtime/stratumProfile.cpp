@@ -232,6 +232,9 @@ void StratumProfileConfig::apply_compiler_ergo(Mode mode) {
     FLAG_SET_ERGO_IF_DEFAULT(LoopStripMiningIterShortLoop, 256);
   }
 
+  // Allow scalar replacement of larger short-lived temporary arrays (e.g. packet/chunk scratch buffers).
+  FLAG_SET_ERGO_IF_DEFAULT(EliminateAllocationArraySizeLimit, 128);
+
   // Cache common integer IDs (block states, entity IDs, chunk indices) without boxing allocation.
   FLAG_SET_ERGO_IF_DEFAULT(AutoBoxCacheMax, server ? 4096 : 2048);
 #endif // COMPILER2
