@@ -36,6 +36,10 @@
 #include "gc/z/zGlobals.hpp"
 #endif
 
+#if INCLUDE_SHENANDOAHGC
+#include "gc/shenandoah/shenandoah_globals.hpp"
+#endif
+
 #ifdef COMPILER2
 #include "opto/c2_globals.hpp"
 #endif
@@ -293,8 +297,19 @@ jint StratumProfileConfig::apply_post_compiler() {
     return res;
   }
 
-  const char* gc_name = UseZGC ? (ZGenerational ? "GenZGC" : "ZGC") :
-                        (UseG1GC ? "G1GC" : (UseShenandoahGC ? "Shenandoah" : "Other"));
+  const char* gc_name = "Other";
+  if (UseZGC) {
+    gc_name = ZGenerational ? "GenZGC" : "ZGC";
+  } else if (UseG1GC) {
+    gc_name = "G1GC";
+  } else if (UseShenandoahGC) {
+    gc_name = "ShenandoahGC";
+#if INCLUDE_SHENANDOAHGC
+    if (ShenandoahGCMode != nullptr && strcmp(ShenandoahGCMode, "generational") == 0) {
+      gc_name = "GenShenandoah";
+    }
+#endif
+  }
   if (_detected_p_cores > 0 && _detected_p_cores < _detected_total_cpus) {
     log_info(stratum)("Stratum VM profile '%s' active: GC=%s MaxHeap=" SIZE_FORMAT "M "
                       "CodeCache=" SIZE_FORMAT "M SystemMemoryBarrier=%s HybridPcores=%d/%d",

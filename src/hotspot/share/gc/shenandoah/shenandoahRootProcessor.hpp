@@ -103,7 +103,7 @@ private:
 public:
   ShenandoahCodeCacheRoots(ShenandoahPhaseTimings::Phase phase);
 
-  void code_blobs_do(CodeBlobClosure* blob_cl, uint worker_id);
+  void nmethods_do(CodeBlobClosure* nmethod_cl, uint worker_id);
 };
 
 template <bool CONCURRENT>

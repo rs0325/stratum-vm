@@ -71,6 +71,15 @@ void AgeTable::clear() {
   }
 }
 
+#ifndef PRODUCT
+bool AgeTable::is_clear() const {
+  for (const size_t* p = sizes; p < sizes + table_size; ++p) {
+    if (*p != 0) return false;
+  }
+  return true;
+}
+#endif // !PRODUCT
+
 void AgeTable::merge(const AgeTable* subTable) {
   for (int i = 0; i < table_size; i++) {
     sizes[i]+= subTable->sizes[i];
@@ -116,6 +125,26 @@ void AgeTable::print_age_table(uint tenuring_threshold) {
 void AgeTable::print_on(outputStream* st, uint tenuring_threshold) {
   st->print_cr("Age table with threshold %u (max threshold " UINTX_FORMAT ")",
                tenuring_threshold, MaxTenuringThreshold);
+
+  size_t total = 0;
+  uint age = 1;
+  while (age < table_size) {
+    size_t word_size = sizes[age];
+    total += word_size;
+    if (word_size > 0) {
+      st->print_cr("- age %3u: " SIZE_FORMAT_W(10) " bytes, " SIZE_FORMAT_W(10) " total",
+                   age, word_size * oopSize, total * oopSize);
+    }
+    AgeTableTracer::send_tenuring_distribution_event(age, word_size * oopSize);
+    if (_use_perf_data) {
+      _perf_sizes[age]->set_value(word_size * oopSize);
+    }
+    age++;
+  }
+}
+
+void AgeTable::print_on(outputStream* st) {
+  st->print_cr("Age table:");
 
   size_t total = 0;
   uint age = 1;

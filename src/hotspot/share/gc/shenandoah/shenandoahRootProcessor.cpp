@@ -82,9 +82,9 @@ ShenandoahThreadRoots::~ShenandoahThreadRoots() {
 ShenandoahCodeCacheRoots::ShenandoahCodeCacheRoots(ShenandoahPhaseTimings::Phase phase) : _phase(phase) {
 }
 
-void ShenandoahCodeCacheRoots::code_blobs_do(CodeBlobClosure* blob_cl, uint worker_id) {
+void ShenandoahCodeCacheRoots::nmethods_do(CodeBlobClosure* nmethod_cl, uint worker_id) {
   ShenandoahWorkerTimingsTracker timer(_phase, ShenandoahPhaseTimings::CodeCacheRoots, worker_id);
-  _coderoots_iterator.possibly_parallel_blobs_do(blob_cl);
+  _coderoots_iterator.possibly_parallel_nmethods_do(nmethod_cl);
 }
 
 ShenandoahRootProcessor::ShenandoahRootProcessor(ShenandoahPhaseTimings::Phase phase) :
@@ -159,8 +159,8 @@ void ShenandoahConcurrentRootScanner::roots_do(OopClosure* oops, uint worker_id)
 
     {
       ShenandoahWorkerTimingsTracker timer(_phase, ShenandoahPhaseTimings::CodeCacheRoots, worker_id);
-      CodeBlobToOopClosure blobs(oops, !CodeBlobToOopClosure::FixRelocations);
-      _codecache_snapshot->parallel_blobs_do(&blobs);
+      CodeBlobToOopClosure nmethods(oops, !CodeBlobToOopClosure::FixRelocations);
+      _codecache_snapshot->parallel_nmethods_do(&nmethods);
     }
   }
 
@@ -204,10 +204,10 @@ ShenandoahRootAdjuster::ShenandoahRootAdjuster(uint n_workers, ShenandoahPhaseTi
 
 void ShenandoahRootAdjuster::roots_do(uint worker_id, OopClosure* oops) {
   CodeBlobToOopClosure code_blob_cl(oops, CodeBlobToOopClosure::FixRelocations);
-  ShenandoahCodeBlobAndDisarmClosure blobs_and_disarm_Cl(oops);
+  ShenandoahNMethodAndDisarmClosure nmethods_and_disarm_Cl(oops);
   CodeBlobToOopClosure* adjust_code_closure = ShenandoahCodeRoots::use_nmethod_barriers_for_mark() ?
-                                              static_cast<CodeBlobToOopClosure*>(&blobs_and_disarm_Cl) :
-                                              static_cast<CodeBlobToOopClosure*>(&code_blob_cl);
+                                             static_cast<CodeBlobToOopClosure*>(&nmethods_and_disarm_Cl) :
+                                             static_cast<CodeBlobToOopClosure*>(&code_blob_cl);
   CLDToOopClosure adjust_cld_closure(oops, ClassLoaderData::_claim_strong);
 
   // Process light-weight/limited parallel roots then
@@ -216,7 +216,7 @@ void ShenandoahRootAdjuster::roots_do(uint worker_id, OopClosure* oops) {
   _cld_roots.cld_do(&adjust_cld_closure, worker_id);
 
   // Process heavy-weight/fully parallel roots the last
-  _code_roots.code_blobs_do(adjust_code_closure, worker_id);
+  _code_roots.nmethods_do(adjust_code_closure, worker_id);
   _thread_roots.oops_do(oops, nullptr, worker_id);
 }
 
@@ -229,13 +229,13 @@ ShenandoahHeapIterationRootScanner::ShenandoahHeapIterationRootScanner(uint n_wo
   _code_roots(ShenandoahPhaseTimings::heap_iteration_roots) {
 }
 
-class ShenandoahMarkCodeBlobClosure : public CodeBlobClosure {
+class ShenandoahMarkNMethodClosure : public CodeBlobClosure {
 private:
   OopClosure* const _oops;
   BarrierSetNMethod* const _bs_nm;
 
 public:
-  ShenandoahMarkCodeBlobClosure(OopClosure* oops) :
+  ShenandoahMarkNMethodClosure(OopClosure* oops) :
     _oops(oops),
     _bs_nm(BarrierSet::barrier_set()->barrier_set_nmethod()) {}
 
@@ -256,7 +256,7 @@ public:
 void ShenandoahHeapIterationRootScanner::roots_do(OopClosure* oops) {
   // Must use _claim_other to avoid interfering with concurrent CLDG iteration
   CLDToOopClosure clds(oops, ClassLoaderData::_claim_other);
-  ShenandoahMarkCodeBlobClosure code(oops);
+  ShenandoahMarkNMethodClosure code(oops);
   ShenandoahParallelOopsDoThreadClosure tc_cl(oops, &code, nullptr);
 
   ResourceMark rm;
@@ -267,6 +267,6 @@ void ShenandoahHeapIterationRootScanner::roots_do(OopClosure* oops) {
   _cld_roots.cld_do(&clds, 0);
 
   // Process heavy-weight/fully parallel roots the last
-  _code_roots.code_blobs_do(&code, 0);
+  _code_roots.nmethods_do(&code, 0);
   _thread_roots.threads_do(&tc_cl, 0);
 }

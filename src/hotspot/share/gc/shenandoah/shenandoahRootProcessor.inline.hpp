@@ -152,16 +152,16 @@ public:
 //      we risk executing that code cache blob, and crashing.
 template <typename T>
 void ShenandoahSTWRootScanner::roots_do(T* oops, uint worker_id) {
-  MarkingCodeBlobClosure blobs_cl(oops, !CodeBlobToOopClosure::FixRelocations, true /*FIXME*/);
+  MarkingCodeBlobClosure nmethods_cl(oops, !CodeBlobToOopClosure::FixRelocations, true /*FIXME*/);
   CLDToOopClosure clds(oops, ClassLoaderData::_claim_strong);
   ResourceMark rm;
 
   if (_unload_classes) {
-    _thread_roots.oops_do(oops, &blobs_cl, worker_id);
+    _thread_roots.oops_do(oops, &nmethods_cl, worker_id);
     _cld_roots.always_strong_cld_do(&clds, worker_id);
   } else {
     _thread_roots.oops_do(oops, nullptr, worker_id);
-    _code_roots.code_blobs_do(&blobs_cl, worker_id);
+    _code_roots.nmethods_do(&nmethods_cl, worker_id);
     _cld_roots.cld_do(&clds, worker_id);
   }
 
@@ -170,11 +170,11 @@ void ShenandoahSTWRootScanner::roots_do(T* oops, uint worker_id) {
 
 template <typename IsAlive, typename KeepAlive>
 void ShenandoahRootUpdater::roots_do(uint worker_id, IsAlive* is_alive, KeepAlive* keep_alive) {
-  CodeBlobToOopClosure update_blobs(keep_alive, CodeBlobToOopClosure::FixRelocations);
-  ShenandoahCodeBlobAndDisarmClosure blobs_and_disarm_Cl(keep_alive);
+  CodeBlobToOopClosure update_nmethods(keep_alive, CodeBlobToOopClosure::FixRelocations);
+  ShenandoahNMethodAndDisarmClosure nmethods_and_disarm_Cl(keep_alive);
   CodeBlobToOopClosure* codes_cl = ShenandoahCodeRoots::use_nmethod_barriers_for_mark() ?
-                                   static_cast<CodeBlobToOopClosure*>(&blobs_and_disarm_Cl) :
-                                   static_cast<CodeBlobToOopClosure*>(&update_blobs);
+                                  static_cast<CodeBlobToOopClosure*>(&nmethods_and_disarm_Cl) :
+                                  static_cast<CodeBlobToOopClosure*>(&update_nmethods);
 
   CLDToOopClosure clds(keep_alive, ClassLoaderData::_claim_strong);
 
@@ -184,7 +184,7 @@ void ShenandoahRootUpdater::roots_do(uint worker_id, IsAlive* is_alive, KeepAliv
   _cld_roots.cld_do(&clds, worker_id);
 
   // Process heavy-weight/fully parallel roots the last
-  _code_roots.code_blobs_do(codes_cl, worker_id);
+  _code_roots.nmethods_do(codes_cl, worker_id);
   _thread_roots.oops_do(keep_alive, nullptr, worker_id);
 }
 
