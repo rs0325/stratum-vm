@@ -745,6 +745,28 @@ public class Inflater {
         return inflateRawOneShot0(src, srcOff, srcLen, dst, dstOff, dstLen);
     }
 
+    /**
+     * Interrupt-safe, lock-free positional read (POSIX {@code pread64}) for the
+     * {@link ZipFile} read path. Reads up to {@code dstLen} bytes starting at file
+     * offset {@code pos} into {@code dst[dstOff .. dstOff + dstLen)} without
+     * modifying the file descriptor offset or closing the descriptor on thread
+     * interruption.
+     *
+     * @return number of bytes read ({@code >= 0}, {@code 0} on EOF),
+     *         {@code -1} on I/O or parameter error, or {@code -2} if unsupported
+     *         on this platform (e.g. Windows).
+     */
+    static int preadUpTo(int fd, byte[] dst, int dstOff, int dstLen, long pos) {
+        Preconditions.checkFromIndexSize(dstOff, dstLen, dst.length, Preconditions.AIOOBE_FORMATTER);
+        if (fd < 0 || pos < 0) {
+            return -1;
+        }
+        if (dstLen == 0) {
+            return 0;
+        }
+        return preadUpTo0(fd, dst, dstOff, dstLen, pos);
+    }
+
     private static native void initIDs();
     private static native long init(boolean nowrap);
     private static native void setDictionary(long addr, byte[] b, int off,
@@ -765,6 +787,8 @@ public class Inflater {
     private static native int inflateRawOneShot0(
         byte[] src, int srcOff, int srcLen,
         byte[] dst, int dstOff, int dstLen);
+    private static native int preadUpTo0(
+        int fd, byte[] dst, int dstOff, int dstLen, long pos);
     private static native int getAdler(long addr);
     private static native void reset(long addr);
     private static native void end(long addr);

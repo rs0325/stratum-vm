@@ -37,7 +37,14 @@
  *  3. Stateless lock-free pooled one-shot raw DEFLATE helper (inflateRawOneShot0)
  *     for ZipFile/JAR entry extraction (<= 256 KB), bypassing Inflater/Cleaner
  *     allocation and GCLocker pinning entirely.
+ *  4. Interrupt-safe lock-free positional POSIX pread64 helper (preadUpTo0) for
+ *     ZipFile concurrent reads without seek() serialization or GCLocker pinning.
  */
+
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_GNU_SOURCE) && \
+    !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -45,6 +52,17 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/types.h>
+#include <unistd.h>
+#if defined(__linux__) && (defined(_LARGEFILE64_SOURCE) || defined(_GNU_SOURCE))
+#define STRATUM_PREAD pread64
+#define STRATUM_OFF_T off64_t
+#else
+#define STRATUM_PREAD pread
+#define STRATUM_OFF_T off_t
+#endif
+#endif
 #include "jlong.h"
 #include "jni.h"
 #include "jvm.h"
@@ -86,6 +104,7 @@ static jfieldID outputConsumedID;
 #ifdef STRATUM_USE_LIBDEFLATE
 
 #define STRATUM_ONESHOT_MAX_SIZE  (256 * 1024)
+#define STRATUM_PREAD_SCRATCH_MAX (STRATUM_ONESHOT_MAX_SIZE + 4096)
 #define STRATUM_ONESHOT_POOL_SIZE 32
 
 typedef struct {
@@ -183,16 +202,7 @@ static OneShotSlot *acquire_oneshot_slot(uint32_t pref_idx)
         }
     }
 
-    OneShotSlot *slot = (OneShotSlot *)calloc(1, sizeof(OneShotSlot));
-    if (slot == NULL) {
-        return NULL;
-    }
-    slot->decomp = libdeflate_alloc_decompressor();
-    if (slot->decomp == NULL) {
-        free(slot);
-        return NULL;
-    }
-    return slot;
+    return (OneShotSlot *)calloc(1, sizeof(OneShotSlot));
 }
 
 static void release_oneshot_slot(uint32_t pref_idx, OneShotSlot *slot)
@@ -207,17 +217,25 @@ static void release_oneshot_slot(uint32_t pref_idx, OneShotSlot *slot)
     free_oneshot_slot(slot);
 }
 
-static unsigned char *ensure_oneshot_scratch(unsigned char **buf, size_t *cap, size_t needed)
+static unsigned char *ensure_oneshot_scratch(unsigned char **buf, size_t *cap,
+                                             size_t needed, size_t max_cap)
 {
+    if (needed > max_cap) {
+        return NULL;
+    }
     if (*cap >= needed) {
         return *buf;
     }
     size_t new_cap = (*cap == 0) ? 16384 : *cap;
     while (new_cap < needed) {
+        if (new_cap >= max_cap) {
+            new_cap = max_cap;
+            break;
+        }
         new_cap <<= 1;
     }
-    if (new_cap > STRATUM_ONESHOT_MAX_SIZE) {
-        new_cap = STRATUM_ONESHOT_MAX_SIZE;
+    if (new_cap > max_cap) {
+        new_cap = max_cap;
     }
     unsigned char *p = (unsigned char *)realloc(*buf, new_cap);
     if (p != NULL) {
@@ -333,6 +351,7 @@ Java_java_util_zip_Inflater_initIDs(JNIEnv *env, jclass cls)
 JNIEXPORT jlong JNICALL
 Java_java_util_zip_Inflater_init(JNIEnv *env, jclass cls, jboolean nowrap)
 {
+    (void)cls;
     InflateContext *ctx = (InflateContext *)calloc(1, sizeof(InflateContext));
 
     if (ctx == NULL) {
@@ -385,6 +404,7 @@ JNIEXPORT void JNICALL
 Java_java_util_zip_Inflater_setDictionary(JNIEnv *env, jclass cls, jlong addr,
                                           jbyteArray b, jint off, jint len)
 {
+    (void)cls;
     InflateContext *ctx = (InflateContext *)jlong_to_ptr(addr);
     jint res;
     if (len >= 0 && len <= STRATUM_DICT_STACK_SIZE) {
@@ -408,6 +428,7 @@ JNIEXPORT void JNICALL
 Java_java_util_zip_Inflater_setDictionaryBuffer(JNIEnv *env, jclass cls, jlong addr,
                                                 jlong bufferAddr, jint len)
 {
+    (void)cls;
     InflateContext *ctx = (InflateContext *)jlong_to_ptr(addr);
     Bytef *buf = (Bytef *)jlong_to_ptr(bufferAddr);
     jint res = inflateSetDictionary(&ctx->strm, buf, len);
@@ -704,10 +725,19 @@ Java_java_util_zip_Inflater_inflateRawOneShot0(JNIEnv *env, jclass cls,
         return -1;
     }
 
+    if (slot->decomp == NULL) {
+        slot->decomp = libdeflate_alloc_decompressor();
+        if (slot->decomp == NULL) {
+            release_oneshot_slot(pref_idx, slot);
+            return -1;
+        }
+    }
+
     if (srcLen <= STRATUM_STACK_BUF_SIZE) {
         in_buf = in_stack;
     } else {
-        in_buf = ensure_oneshot_scratch(&slot->scratch_in, &slot->scratch_in_cap, (size_t)srcLen);
+        in_buf = ensure_oneshot_scratch(&slot->scratch_in, &slot->scratch_in_cap,
+                                        (size_t)srcLen, STRATUM_PREAD_SCRATCH_MAX);
         if (in_buf == NULL) {
             release_oneshot_slot(pref_idx, slot);
             return -1;
@@ -717,7 +747,8 @@ Java_java_util_zip_Inflater_inflateRawOneShot0(JNIEnv *env, jclass cls,
     if (dstLen <= STRATUM_STACK_BUF_SIZE) {
         out_buf = out_stack;
     } else {
-        out_buf = ensure_oneshot_scratch(&slot->scratch_out, &slot->scratch_out_cap, (size_t)dstLen);
+        out_buf = ensure_oneshot_scratch(&slot->scratch_out, &slot->scratch_out_cap,
+                                         (size_t)dstLen, STRATUM_ONESHOT_MAX_SIZE);
         if (out_buf == NULL) {
             release_oneshot_slot(pref_idx, slot);
             return -1;
@@ -761,14 +792,125 @@ Java_java_util_zip_Inflater_inflateRawOneShot0(JNIEnv *env, jclass cls,
 }
 
 JNIEXPORT jint JNICALL
+Java_java_util_zip_Inflater_preadUpTo0(JNIEnv *env, jclass cls,
+                                       jint fd, jbyteArray dstArray,
+                                       jint dstOff, jint dstLen, jlong pos)
+{
+    (void)cls;
+#ifdef _WIN32
+    (void)env;
+    (void)fd;
+    (void)dstArray;
+    (void)dstOff;
+    (void)dstLen;
+    (void)pos;
+    return -2;
+#else
+    unsigned char stack_buf[STRATUM_STACK_BUF_SIZE];
+    unsigned char *buf = NULL;
+    unsigned char *heap_buf = NULL;
+#ifdef STRATUM_USE_LIBDEFLATE
+    OneShotSlot *slot = NULL;
+    uint32_t pref_idx = 0;
+#endif
+    jint total = 0;
+
+    if (fd < 0 || dstArray == NULL || dstOff < 0 || dstLen < 0 || pos < 0) {
+        return -1;
+    }
+    if (dstLen == 0) {
+        return 0;
+    }
+    if (pos > INT64_MAX - (jlong)dstLen) {
+        return -1;
+    }
+    {
+        jlong end_pos = pos + (jlong)dstLen;
+        if ((jlong)(STRATUM_OFF_T)pos != pos ||
+            (jlong)(STRATUM_OFF_T)end_pos != end_pos) {
+            return -1;
+        }
+    }
+
+    if (dstLen <= STRATUM_STACK_BUF_SIZE) {
+        buf = stack_buf;
+    } else {
+#ifdef STRATUM_USE_LIBDEFLATE
+        if (dstLen <= STRATUM_PREAD_SCRATCH_MAX) {
+            pref_idx = oneshot_pool_index(env);
+            slot = acquire_oneshot_slot(pref_idx);
+            if (slot != NULL) {
+                buf = ensure_oneshot_scratch(&slot->scratch_in,
+                                             &slot->scratch_in_cap,
+                                             (size_t)dstLen,
+                                             STRATUM_PREAD_SCRATCH_MAX);
+                if (buf == NULL) {
+                    release_oneshot_slot(pref_idx, slot);
+                    slot = NULL;
+                }
+            }
+        }
+#endif
+        if (buf == NULL) {
+            heap_buf = (unsigned char *)malloc((size_t)dstLen);
+            if (heap_buf == NULL) {
+                return -1;
+            }
+            buf = heap_buf;
+        }
+    }
+
+    while (total < dstLen) {
+        ssize_t n;
+        do {
+            n = STRATUM_PREAD((int)fd,
+                              buf + (size_t)total,
+                              (size_t)(dstLen - total),
+                              (STRATUM_OFF_T)(pos + (jlong)total));
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            total = -1;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (jint)n;
+    }
+
+    if (total > 0) {
+        (*env)->SetByteArrayRegion(env, dstArray, (jsize)dstOff, (jsize)total,
+                                   (const jbyte *)buf);
+        if ((*env)->ExceptionCheck(env)) {
+            total = -1;
+        }
+    }
+
+#ifdef STRATUM_USE_LIBDEFLATE
+    if (slot != NULL) {
+        release_oneshot_slot(pref_idx, slot);
+    }
+#endif
+    if (heap_buf != NULL) {
+        free(heap_buf);
+    }
+    return total;
+#endif
+}
+
+JNIEXPORT jint JNICALL
 Java_java_util_zip_Inflater_getAdler(JNIEnv *env, jclass cls, jlong addr)
 {
+    (void)env;
+    (void)cls;
     return (jint)((InflateContext *)jlong_to_ptr(addr))->strm.adler;
 }
 
 JNIEXPORT void JNICALL
 Java_java_util_zip_Inflater_reset(JNIEnv *env, jclass cls, jlong addr)
 {
+    (void)cls;
     InflateContext *ctx = (InflateContext *)jlong_to_ptr(addr);
     if (ctx->zlib_active || ctx->has_dict) {
         if (inflateReset(&ctx->strm) != Z_OK) {
@@ -789,6 +931,7 @@ Java_java_util_zip_Inflater_reset(JNIEnv *env, jclass cls, jlong addr)
 JNIEXPORT void JNICALL
 Java_java_util_zip_Inflater_end(JNIEnv *env, jclass cls, jlong addr)
 {
+    (void)cls;
     InflateContext *ctx = (InflateContext *)jlong_to_ptr(addr);
     int res = inflateEnd(&ctx->strm);
 #ifdef STRATUM_USE_LIBDEFLATE
