@@ -126,7 +126,7 @@ public class ZipInputStream extends InflaterInputStream implements ZipConstants 
      * @since 1.7
      */
     public ZipInputStream(InputStream in, Charset charset) {
-        super(new PushbackInputStream(in, 512), new Inflater(true), 512);
+        super(new PushbackInputStream(in, DEFAULT_BUF_SIZE), new Inflater(true), DEFAULT_BUF_SIZE);
         usesDefaultInflater = true;
         if (in == null) {
             throw new NullPointerException("in is null");
@@ -168,6 +168,9 @@ public class ZipInputStream extends InflaterInputStream implements ZipConstants 
      */
     public void closeEntry() throws IOException {
         ensureOpen();
+        if (entry != null && tmpbuf.length < DEFAULT_BUF_SIZE) {
+            tmpbuf = new byte[DEFAULT_BUF_SIZE];
+        }
         while (read(tmpbuf, 0, tmpbuf.length) != -1) ;
         entryEOF = true;
     }
@@ -459,6 +462,9 @@ public class ZipInputStream extends InflaterInputStream implements ZipConstants 
         }
         ensureOpen();
         int max = (int)Math.min(n, Integer.MAX_VALUE);
+        if (max > tmpbuf.length && tmpbuf.length < DEFAULT_BUF_SIZE) {
+            tmpbuf = new byte[DEFAULT_BUF_SIZE];
+        }
         int total = 0;
         while (total < max) {
             int len = max - total;

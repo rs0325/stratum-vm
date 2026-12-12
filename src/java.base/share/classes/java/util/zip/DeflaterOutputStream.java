@@ -44,7 +44,7 @@ public class DeflaterOutputStream extends FilterOutputStream {
     /*
      * The default size of the output buffer
      */
-    static final int DEFAULT_BUF_SIZE = 512;
+    static final int DEFAULT_BUF_SIZE = 8192;
 
     /*
      * When calling Deflater.deflate() with Deflater.SYNC_FLUSH or Deflater.FULL_FLUSH,
