@@ -25,9 +25,12 @@ Measured on **AMD Ryzen 7 5700X (8C/16T)** across **Windows 11 x64** (vs Eclipse
 | **16T MC Tick Sim** (4-Way Poly + `ReduceAllocationMerges` + `atan2` + AVX2 VarShift) | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× faster, -62.5% alloc** |
 | **16T `DirectByteBuffer` Off-Heap Churn** (`@Contended` + lazy `calloc`) | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54× – 4.42× faster** |
 | **144 Hz / 240 Hz `parkNanos` Under CPU Load** (Windows 11) | +8.25 / +11.19 ms avg | **+0.18 / +0.33 ms avg** | **34× – 46× lower frame jitter** |
-| **Isolated GCP Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1 Max Pause** | 194.5 ms (22.6 ms avg) | **46.3 ms (9.5 ms avg)** | **-76.2% max pause (<50 ms tick!)** |
-| **Isolated GCP Zen 4 8T Anvil Chunk / AES-CFB8 Decrypt** | 48.0 / 314.9 MB/s | **323.1 / 2,465.8 MB/s** | **6.72× Chunk / 7.83× AES Dec** |
-| **500-Entry Mod JAR Loading** (One-shot `libdeflate` `ZipFile`) | 794.5 MB/s (1T) / 747.1 (16T) | **1,403.5 MB/s (1T) / 1,680.5 (16T)** | **1.77× 1T / 2.25× 16T** |
+| **Isolated GCP Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1 (`--lto --pgo`)** | 7.79 mspt / 200.8 ms max GC | **7.18 mspt / 45.9 ms max GC** | **-7.8% MSPT, -65.1% GC sum (<50 ms!)** |
+| **Isolated GCP Zen 4 Paper 1.21.4 8G GenZGC (`--lto --pgo`)** | 9.09 mspt / 1.52 s chunk save | **8.29 mspt (11 µs max) / 1.08 s** | **-8.8% MSPT (-24.7% 10s), -28.9% save** |
+| **Isolated GCP Zen 4 8T Anvil Chunk / AES-CFB8 Decrypt** | 48.0 / 323.1 MB/s | **326.0 / 2,451.7 MB/s** | **6.79× Chunk / 7.59× AES Dec** |
+| **500-Entry Shared Mod JAR 16T Loading** (Lock-Free `ZipFile` + POSIX `pread64`) | 747.1 MB/s | **11,109.9 MB/s (Lin) / 11,756.5 (Win Multi)** | **14.87× faster (7.63× scaling)** |
+| **Post-Loop / PhaseCCP C2 Escape Analysis** (`-XX:+PostLoopEscapeAnalysis`) | 80–1,536 B/op (33–150 ns) | **`0.00 B/op` (0.86–58.4 ns)** | **-100% alloc, up to 38.7× faster** |
+| **GZIP 64 KB NBT Streaming** (8 KB default buffers + batched header/trailer) | 196.4 MB/s (512 B) | **425.1 MB/s (Win) / 710.7 (Lin)** | **1.94×+ faster `.dat`/`.mca` streams** |
 | **Windows `WaitOnAddress` Safepoint Storm p99 / Mutator Work** | 3,026.9 µs / 13.97M loops | **1,510.1 µs / 24.55M loops** | **-50.1% p99 tail, +75.7% work** |
 | **16T Contended `ObjectMonitor` (`TrySpin` SMT Backoff, Win)** | 32.77 M ops/s | **49.69 M ops/s** | **+51.6% contended throughput** |
 | **AVX2 `Arrays.fill` (`OptimizeFill=true` default)** | 7.95–17.6 GB/s | **32.4–121.3 GB/s** | **3.4× – 6.9× faster chunk clears** |
@@ -80,7 +83,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 ## Key Optimizations
 
 ### 1. C2 JIT Compiler
-- **Reduce Allocation Merges (`-XX:+ReduceAllocationMerges`, default ON):** Backported from OpenJDK 23u (`JDK-8287061`, `JDK-8316991` + 16 crash/correctness fixes). Scalar-replaces `BlockPos`, `Vec3`, nullable `Optional`, and multi-branch `switch` objects merged across `Phi` nodes (`0.00 B/op`).
+- **Reduce Allocation Merges (`-XX:+ReduceAllocationMerges`, default ON) & Post-Loop Escape Analysis (`-XX:+PostLoopEscapeAnalysis`, default ON):** Backported from OpenJDK 23u (`JDK-8287061`, `JDK-8316991` + 18 fixes) plus a bounded conditional 2nd Escape Analysis pass after `optimize_loops()` and `PhaseCCP` (with `EliminateAllocationArraySizeLimit=128` under `StratumProfile`). Scalar-replaces `Phi`-merged `BlockPos`/`Vec3`/`Optional` and post-unroll/post-unswitch/post-CCP arrays (`0.00 B/op`, up to **38.7× faster**).
 - **3–4 Way Polymorphic Inlining with `ciMethod*` Deduplication:** Raises `TypeProfileWidth` default `2` → `4` and deduplicates multiple receiver `Klass*` types that resolve to the same `ciMethod*` (preventing megamorphic collapse in `Block` / `BlockState` / `Entity` hierarchies).
 - **SuperWord AVX2 Variable Vector Shifts:** Auto-vectorizes variable-shift loops (`vpsllvd`/`vpsrlvd`/`vpsravd`) used by chunk `PalettedContainer` / `SimpleBitStorage` bit packing.
 - **x86_64 2× Unrolled Megamorphic Itable Scan:** Unrolls `L_scan_holder` in `macroAssembler_x86.cpp` with safe null-sentinel checks before touching slot 1.
@@ -94,7 +97,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **`UseSystemMemoryBarrier=true` by default:** Enables OS-assisted asymmetric safepoint barriers (`membarrier` on Linux, `FlushProcessWriteBuffers` on Windows) to remove `lock addl` fencing on every JNI transition.
 
 ### 3. Compression, Cryptography, NBT, NIO & Math
-- **`libzip` SIMD Engine (`zlib-ng` 2.3.3 + `libdeflate` v1.27) & `ZipFile` One-Shot Fast Path:** Compiled at `OPTIMIZATION := HIGHEST` with AVX2/AVX-512 runtime dispatch, lock-free 32-slot `libdeflate` pool for `ZipFile.getInputStream` entries `<= 256 KB` (**1.77×–2.25× faster** Mod JAR reading with zero `Inflater`/GCLocker pinning), and preserved stock `libzip/zlib` for `libjli` / `libsplashscreen`.
+- **`libzip` SIMD Engine (`zlib-ng` 2.3.3 + `libdeflate` v1.27), Lock-Free `ZipFile` (`pread64`) & 8 KB Zip/GZIP Streams:** Compiled at `OPTIMIZATION := HIGHEST` with AVX2/AVX-512 dispatch; lock-free `ZipFile.getInputStream` with bootstrap-safe `Unsafe` reader-drain guard, interrupt-safe POSIX `pread64`, and 32-slot `libdeflate` pool (**11.1 GB/s** 16T Mod JAR reading, **14.87×** vs stock); 8 KB default buffers across `DeflaterOutputStream`/`InflaterInputStream`/`GZIP*Stream`/`ZipInputStream` + batched GZIP header/trailer parsing (**1.94×** faster 64 KB NBT I/O). Stock `libzip/zlib` is preserved for `libjli` / `libsplashscreen`.
 - **x86_64 AES-NI 8-Way Pipelined `AES/CFB8/NoPadding` C2 Intrinsic:** Accelerates Minecraft online-mode Netty packet encryption (~1.8×) and decryption (**~11–16×**).
 - **NBT `DataInputStream.readUTF` / `DataOutputStream.writeUTF`:** SIMD/SWAR Latin1 fast paths preserving full Modified UTF-8 semantics and `String` immutability.
 - **DirectByteBuffer Overhaul (`Bits.java`, `DirectByteBuffer`, `unsafe.cpp`):**
@@ -118,6 +121,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | `-XX:StratumProfile=<mode>` | `"off"` | *(new)* | All | Workload profile: `"off"`, `"client"`, or `"server"`. |
 | `-Xlog:stratum` | *(off)* | *(new tag)* | All | Logs active Stratum profile summary at startup. |
 | `-XX:+ReduceAllocationMerges` | `true` | *(JDK 22+)* | All (C2) | Scalar-replaces Phi-merged allocations (`BlockPos`/`Vec3`/`Optional`). |
+| `-XX:+PostLoopEscapeAnalysis` | `true` | *(new)* | All (C2) | Bounded conditional 2nd EA pass after `optimize_loops()` and `PhaseCCP`. |
 | `-XX:LockingMode` | `2` (`LM_LIGHTWEIGHT`) | `1` (`LM_LEGACY`) | All | Enables Recursive Lightweight Locking by default (product flag). |
 | `-XX:TypeProfileWidth` | `4` | `2` | All | Receiver types profiled per call/cast site (3–4 way poly inlining). |
 | `-XX:+UseSystemMemoryBarrier` | `true` | `false` | Linux / Win | OS-assisted asymmetric safepoint barriers when supported. |
@@ -143,7 +147,7 @@ Applied in [stratumProfile.cpp](src/hotspot/share/runtime/stratumProfile.cpp) **
 | **TLAB** | `TLABWasteTargetPercent` / `RefillWasteFraction` / `Inc` | `2` / `24` / `16` | `2` / `24` / `16` | Keeps 16–64 KB chunk/lighting arrays in TLAB. |
 | **CodeCache** | `ReservedCodeCacheSize` / `NonNMethod` / `ICBuffer` | `512M` / `16M` / `256K` | `512M` / `16M` / `256K` | Plus `SweeperThreshold=25.0`, `DontCompileHugeMethods=false`. |
 | **C2 JIT** | `InlineSmallCode` / `MaxInlineLevel` / `FreqInlineSize` | `4000` / `20` / `450` | `4000` / `20` / `450` | Pierces Mixin/Codec wrappers (`LoopUnrollLimit=100`). |
-| **C2 JIT** | `LoopStripMiningIter` / `ShortLoop` / `AutoBoxCacheMax` | `4096` / `256` / `2048` | `4096` / `256` / `4096` | Aligned to `16×16×16` chunk sections & `16×16` columns. |
+| **C2 JIT** | `LoopStripMiningIter` / `ShortLoop` / `AutoBoxCacheMax` | `4096` / `256` / `2048` | `4096` / `256` / `4096` | Aligned to `16×16×16` chunk sections & `16×16` columns (`EliminateAllocationArraySizeLimit=128`). |
 | **Compiler** | `CICompilerCount` | `clamp(cpus/3, 4, 6)` *(if `≥8` CPUs)* | *(default)* | Prevents JIT bursts from starving client render thread. |
 | **Runtime** | `SymbolTableSize` / `StringTableSize` / `CLD Dict` | `131072` / `131072` / `2048` | `131072` / `262144` / `2048` | Sized for modded/plugin class graphs & NBT keys. |
 | **OS & Props** | `ForceTimeHighResolution` (Win) / `TimerSlack` (Lin) | `true` / `1000` ns | `true` / `1000` ns | Plus Linux silent `UseTransparentHugePages` (non-ZGC `server`). |
@@ -202,6 +206,7 @@ javac benchmarks/StratumBench.java benchmarks/HighLoadStressBench.java
 java -XX:StratumProfile=server -cp benchmarks StratumBench
 java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoadStressBench
 
-# Noise-free isolated Google Cloud benchmark (ephemeral VM auto-deleted on exit)
+# Noise-free isolated Google Cloud benchmarks (ephemeral VM auto-deleted on exit)
 bash scripts/gcp-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --suite all --heaps "4G 8G"
+bash scripts/gcp-lto-pgo-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --paper-heap 8G
 ```

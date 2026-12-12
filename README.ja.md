@@ -25,9 +25,12 @@
 | **16 スレッド MC Tick 模擬**（4-Way 多態＋`ReduceAllocationMerges`＋`atan2`＋AVX2 可変シフト） | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× 高速化・ヒープ割当 -62.5%** |
 | **16 スレッド `DirectByteBuffer` オフヒープ確保**（`@Contended`＋遅延 `calloc`） | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54×〜4.42× 高速化** |
 | **CPU 飽和負荷下 144Hz / 240Hz `parkNanos` ジッタ**（Windows 11） | 平均 +8.25 / +11.19 ms | **平均 +0.18 / +0.33 ms** | **フレーム遅延 34×〜46× 低減** |
-| **GCP 隔離 Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1 最大停止** | 194.5 ms（平均 22.6 ms） | **46.3 ms（平均 9.5 ms）** | **最大停止 -76.2%（50 ms 予算内！）** |
-| **GCP 隔離 Zen 4 8T チャンク圧縮 / AES-CFB8 復号** | 48.0 / 314.9 MB/s | **323.1 / 2,465.8 MB/s** | **チャンク 6.72× / AES 復号 7.83×** |
-| **500 エントリ Mod JAR 読込**（`ZipFile` 一括 `libdeflate`） | 794.5 MB/s (1T) / 747.1 (16T) | **1,403.5 MB/s (1T) / 1,680.5 (16T)** | **1T 1.77× / 16T 2.25× 高速化** |
+| **GCP 隔離 Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1（`--lto --pgo`）** | 7.79 mspt / 最大 GC 200.8 ms | **7.18 mspt / 最大 GC 45.9 ms** | **MSPT -7.8%・GC累計 -65.1%（50 ms 未満！）** |
+| **GCP 隔離 Zen 4 Paper 1.21.4 8G GenZGC（`--lto --pgo`）** | 9.09 mspt / チャンク保存 1.52 s | **8.29 mspt（最大 11 µs）/ 1.08 s** | **MSPT -8.8%（直近10s -24.7%）・保存 -28.9%** |
+| **GCP 隔離 Zen 4 8T チャンク圧縮 / AES-CFB8 復号** | 48.0 / 323.1 MB/s | **326.0 / 2,451.7 MB/s** | **チャンク 6.79× / AES 復号 7.59×** |
+| **500 エントリ共有 Mod JAR 16T 読込**（ロックフリー `ZipFile`＋POSIX `pread64`） | 747.1 MB/s | **11,109.9 MB/s (Lin) / 11,756.5 (Win Multi)** | **14.87× 高速化（7.63× スケーリング）** |
+| **Post-Loop / PhaseCCP C2 Escape Analysis**（`-XX:+PostLoopEscapeAnalysis`） | 80〜1,536 B/op（33〜150 ns） | **`0.00 B/op`（0.86〜58.4 ns）** | **ヒープ割当 -100%・最大 38.7× 高速化** |
+| **GZIP 64 KB NBT ストリーミング**（8 KB 既定バッファ＋バッチ化） | 196.4 MB/s（512 B） | **425.1 MB/s (Win) / 710.7 (Lin)** | **`.dat`/`.mca` ストリーム 1.94× 以上高速化** |
 | **Windows `WaitOnAddress` セーフポイント嵐 p99 / 処理量** | 3,026.9 µs / 13.97M loops | **1,510.1 µs / 24.55M loops** | **p99 遅延 -50.1%、処理量 +75.7%** |
 | **16 スレッド競合 `ObjectMonitor`（`TrySpin` SMT バックオフ）** | 32.77 M ops/s | **49.69 M ops/s** | **競合スループット +51.6%** |
 | **AVX2 `Arrays.fill`（`OptimizeFill=true` 既定有効化）** | 7.95〜17.6 GB/s | **32.4〜121.3 GB/s** | **3.4×〜6.9× 高速化** |
@@ -80,7 +83,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 ## 主な最適化内容
 
 ### 1. C2 JIT コンパイラ
-- **`ReduceAllocationMerges`（`-XX:+ReduceAllocationMerges`、既定 ON）:** OpenJDK 23u（`JDK-8287061`, `JDK-8316991`＋追従クラッシュ/正確性修正 16 件）をバックポート。`if/else`・nullable `Optional`・多段 `switch` の `Phi` ノードで合流する `BlockPos` / `Vec3` 等のオブジェクトをスカラー置換し、ヒープ確保を `0.00 B/op` へ削減。
+- **`ReduceAllocationMerges`（既定 ON）＆`PostLoopEscapeAnalysis`（既定 ON）:** OpenJDK 23u（`JDK-8287061`, `JDK-8316991`＋修正 18 件）のバックポートに加え、`optimize_loops()`・`PhaseCCP` 後に条件付き有界第 2 回 EA パスを実行（`StratumProfile` 下で `EliminateAllocationArraySizeLimit=128`）。`Phi` 合流オブジェクトおよびループ展開・Unswitch・CCP 後に確定する配列確保を `0.00 B/op` へスカラー置換（最大 **38.7× 高速化**）。
 - **3〜4 Way 多態インライン化＋`ciMethod*` 重複排除:** `TypeProfileWidth` のデフォルトを `2` → `4` へ引き上げ、同一 `ciMethod*` を継承する複数 `Klass*` を統合（`Block` / `BlockState` / `Entity` 階層でのメガモーフィック化を回避）。
 - **SuperWord AVX2 可変ベクタシフト:** チャンクの `PalettedContainer` / `SimpleBitStorage` ビットアンパック等で使われる可変シフトループ（`vpsllvd`/`vpsrlvd`/`vpsravd`）を自動ベクトル化。
 - **x86_64 メガモーフィック Itable 探索の 2× アンロール:** `macroAssembler_x86.cpp` の `L_scan_holder` ループを 2× アンロール（スロット 1 アクセス前の NULL 番兵チェックと `vtableStubs` サイズ予算を厳守）。
@@ -94,7 +97,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **`UseSystemMemoryBarrier=true` 既定有効化:** Linux (`membarrier`) / Windows (`FlushProcessWriteBuffers`) の非対称セーフポイントバリアを有効化し、毎回の JNI 遷移に入る `lock addl` フェンスを除去。
 
 ### 3. 圧縮・暗号化・NBT・NIO・数学
-- **`libzip` SIMD エンジン（`zlib-ng` 2.3.3＋`libdeflate` v1.27）＆`ZipFile` ワンショット展開:** `OPTIMIZATION := HIGHEST` で AVX2 / AVX-512 実行時ディスパッチを有効化し、`<= 256 KB` の JAR/ZIP エントリをロックフリー 32 スロット `libdeflate` プールで一括展開（Mod JAR 読込 **1.77×〜2.25× 高速化**、`Inflater` / GCLocker ピン留めゼロ）。`libjli` / `libsplashscreen` 用の既存 `libzip/zlib` は無変更で維持。
+- **`libzip` SIMD エンジン（`zlib-ng` 2.3.3＋`libdeflate` v1.27）・ロックフリー `ZipFile` (`pread64`) ＆ 8 KB Zip/GZIP ストリーム:** `OPTIMIZATION := HIGHEST` で AVX2/AVX-512 実行時ディスパッチを有効化。`Unsafe` リーダーカウント＋割り込み安全な POSIX `pread64`＋32 スロット `libdeflate` プールにより共有 Mod JAR の 16T 読込 **11.1 GB/s（標準比 14.87×）** を達成し、`DeflaterOutputStream`/`InflaterInputStream`/`GZIP*Stream`/`ZipInputStream` の既定バッファを 512B→8KB 化＆GZIP ヘッダ/トレーラをバッチ化（64KB NBT **1.94×+**）。`libjli` / `libsplashscreen` 用の既存 `libzip/zlib` は無変更で維持。
 - **x86_64 AES-NI 8-Way パイプライン `AES/CFB8/NoPadding` C2 Intrinsic:** Minecraft オンラインモードの Netty パケット暗号化（~1.8×）および復号（**~11〜16×**）を高速化。
 - **NBT `DataInputStream.readUTF` / `DataOutputStream.writeUTF` 高速化:** Modified UTF-8 仕様と `String` 不変性を完全維持した SIMD/SWAR Latin1 高速パス。
 - **DirectByteBuffer 刷新（`Bits.java`, `DirectByteBuffer`, `unsafe.cpp`）:**
@@ -118,6 +121,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | `-XX:StratumProfile=<mode>` | `"off"` | *(新規)* | 全 OS | ワークロード別プロファイル（`"off"`, `"client"`, `"server"`） |
 | `-Xlog:stratum` | *(off)* | *(新規タグ)* | 全 OS | 起動時に有効な Stratum プロファイル情報を出力 |
 | `-XX:+ReduceAllocationMerges` | `true` | *(JDK 22+)* | 全 OS (C2) | `Phi` 合流オブジェクト（`BlockPos`/`Vec3`/`Optional`）のスカラー置換 |
+| `-XX:+PostLoopEscapeAnalysis` | `true` | *(新規)* | 全 OS (C2) | `optimize_loops()`・`PhaseCCP` 後に条件付き有界第 2 回 EA パスを実行 |
 | `-XX:LockingMode` | `2` (`LM_LIGHTWEIGHT`) | `1` (`LM_LEGACY`) | 全 OS | 再帰対応軽量ロックを既定有効化（product フラグ化） |
 | `-XX:TypeProfileWidth` | `4` | `2` | 全 OS | 呼出地点あたりの記録型数（3〜4 way 多態インライン化と連動） |
 | `-XX:+UseSystemMemoryBarrier` | `true` | `false` | Linux / Win | OS 支援の非対称セーフポイントバリアを有効化 |
@@ -143,7 +147,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | **TLAB** | `TLABWasteTargetPercent` / `RefillWasteFraction` / `Inc` | `2` / `24` / `16` | `2` / `24` / `16` | 16〜64 KB チャンク/光配列を TLAB 内に収める |
 | **CodeCache** | `ReservedCodeCacheSize` / `NonNMethod` / `ICBuffer` | `512M` / `16M` / `256K` | `512M` / `16M` / `256K` | `SweeperThreshold=25.0`, `DontCompileHugeMethods=false` |
 | **C2 JIT** | `InlineSmallCode` / `MaxInlineLevel` / `FreqInlineSize` | `4000` / `20` / `450` | `4000` / `20` / `450` | Mixin / Codec ラッパー層を貫通（`LoopUnrollLimit=100`） |
-| **C2 JIT** | `LoopStripMiningIter` / `ShortLoop` / `AutoBoxCacheMax` | `4096` / `256` / `2048` | `4096` / `256` / `4096` | `16×16×16` チャンク断面・`16×16` 列ループに整合 |
+| **C2 JIT** | `LoopStripMiningIter` / `ShortLoop` / `AutoBoxCacheMax` | `4096` / `256` / `2048` | `4096` / `256` / `4096` | `16×16×16` チャンク断面・`16×16` 列ループに整合（`EliminateAllocationArraySizeLimit=128`） |
 | **Compiler** | `CICompilerCount` | `clamp(cpus/3, 4, 6)` *(`≥8` CPU 時)* | *(default)* | クライアント描画スレッドと JIT の CPU 競合を抑制 |
 | **Runtime** | `SymbolTableSize` / `StringTableSize` / `CLD Dict` | `131072` / `131072` / `2048` | `131072` / `262144` / `2048` | 大規模 MOD・プラグイン群と NBT キーに最適化 |
 | **OS & Props** | `ForceTimeHighResolution` (Win) / `TimerSlack` (Lin) | `true` / `1000` ns | `true` / `1000` ns | Linux 非 ZGC `server` では静かに `UseTransparentHugePages` 要求 |
@@ -204,4 +208,5 @@ java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoa
 
 # Google Cloud 使い捨て隔離 VM でのクリーンベンチマーク（完了後に VM を自動削除）
 bash scripts/gcp-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --suite all --heaps "4G 8G"
+bash scripts/gcp-lto-pgo-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --paper-heap 8G
 ```

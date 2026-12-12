@@ -543,9 +543,10 @@ with open(out_log, "w", encoding="utf-8") as lf:
             ready = True
             boot_sec = time.monotonic() - t_start
             threading.Thread(target=drive_console, daemon=True).start()
-        # Paper 1.21.4 /mspt outputs a header line followed by "◴ 5s_avg/min/max, 1m_..., 5m_..."
-        if "from last 5s, 1m, 5m:" in line:
-            m = re.search(r"from last 5s, 1m, 5m:\s*([0-9.]+)/([0-9.]+)/([0-9.]+)", line)
+        # Paper 1.21.4 /mspt outputs "Server tick times (avg/min/max) from last 5s, 10s, 1m:"
+        # followed by "◴ 5s_avg/min/max, 10s_avg/min/max, 1m_avg/min/max"
+        if "Server tick times (avg/min/max) from last" in line:
+            m = re.search(r"from last [^:]+:\s*([0-9.]+)/([0-9.]+)/([0-9.]+)", line)
             if m:
                 mspt_samples.append((float(m.group(1)), float(m.group(2)), float(m.group(3))))
             else:

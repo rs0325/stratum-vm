@@ -257,3 +257,60 @@ Measured on AMD Ryzen 7 5700X (8C/16T, AVX2):
 | **A3** | **`ObjectMonitor::TrySpin` SMT Backoff** (16T 4-lock contention, Win) | 32.77 M ops/s (146.5 ms) | **49.69 M ops/s (96.6 ms)** | **+51.6% throughput**, 0 lost wakeups |
 | **A3** | **AVX2 `OptimizeFill` Default ON** (`Arrays.fill` `short[64]` / `int[64]` / `byte[4096]`) | 7.95 / 14.97 / 17.6 GB/s | **32.39 / 51.48 / 121.3 GB/s** | **3.4× – 6.9× faster** (371 sizes / 12,793 sentinel checks PASS) |
 | **A4** | **HotSpot LTO & 2-Stage Minecraft PGO Pipeline** | N/A | `--lto` / `--pgo` / `--pgo-paper-jar` + SemVer CI | Verified on GCC & MSVC flag pipelines (`bash -n`, YAML) |
+
+---
+
+## 9. Tier B Feature Verification & Microbenchmarks (Windows 11 + Linux x64)
+
+Measured on AMD Ryzen 7 5700X (8C/16T, AVX2):
+
+| Track | Test / Benchmark | Baseline (Pre-Tier B / Stock) | Stratum VM (Tier B) | Improvement / Result |
+| :--- | :--- | ---: | ---: | :--- |
+| **B1** | **500-Entry Shared Mod JAR `16T readAllBytes()`** (`ZipFile` lock-free + POSIX `pread64`) | 747.1 MB/s (stock) / 1,155.5 MB/s (A1 Lin) | **11,109.9 MB/s** (Lin, 7.63×) / **11,756.5 MB/s** (Win Multi-JAR) | **14.87× vs stock / 9.61× vs A1**; 200 close-race cycles & `Thread.interrupt()` 0 errors |
+| **B2** | **`PostLoopEscapeAnalysis` — Unrolled `int[16]` / `double[8]` loops** | `80.00 B/op` (38.3 / 37.7 ns) | **`0.00 B/op`** (**1.44 / 2.32 ns** Lin; **1.90 / 2.49 ns** Win) | **-100% alloc, 16.3× – 26.6× faster** |
+| **B2** | **`PostLoopEscapeAnalysis` — Loop-Unswitched Escape (×64/call)** | `1,536.00 B/op` (149.6 ns) | **`0.00 B/op`** (**58.4 ns** Lin / **52.6 ns** Win) | **-100% alloc, 2.56× – 2.89× faster** |
+| **B2** | **`PostLoopEscapeAnalysis` — `PhaseCCP` Dead-Escape `Vec3`** | `24.00 B/op` | **`0.00 B/op`** | **-100% alloc**; 3/3 deopt rematerialization checks PASS |
+| **B2** | **`EliminateAllocationArraySizeLimit=128` (`Array[96]` const / unrolled)** | `400.00 B/op` (33.2 / 34.0 ns) | **`0.00 B/op`** (**0.86 / 2.36 ns** Lin; **0.85 / 1.88 ns** Win) | **-100% alloc, 14.4× – 38.7× faster** |
+| **B3** | **`java.util.zip` 8 KB Default Buffers + Batched GZIP** (64 KB NBT `FileInputStream`) | 196.4 MB/s (512 B) | **380.5–425.1 MB/s** (Win) / **710.7 MB/s** (Lin) | **+93.7% (1.94×) faster**; 16/16 OpenJDK jtreg & 910 assertions PASS |
+| **B3** | **`GZIPInputStream` 8 KB NBT / `ZipInputStream` 200-entry scan (`BAIS`)** | 431.5 / 555.7 MB/s (512 B) | **779.6 / 781.2 MB/s** (Win) · **522.3 / 701.8 MB/s** (Lin) | **1.40× – 1.73× faster** |
+
+---
+
+## 10. Isolated Google Cloud Zen 4: Standard vs `--lto` vs 2-Stage Minecraft `--lto --pgo` (Track B4)
+
+Built and benchmarked end-to-end from identical commit (`stratum-21 @ 2a54f43a5`, Tier A + Tier B1–B3) on an ephemeral **`c3d-standard-8` (AMD EPYC 9B14 Genoa Zen 4 / AVX-512, 8 vCPUs, 31 GiB RAM, Ubuntu 24.04 Linux 7.0.0-gcp)** via [`scripts/gcp-lto-pgo-bench.sh`](../scripts/gcp-lto-pgo-bench.sh). The `--lto --pgo` build ran 2-stage GCC PGO collecting **1,518 `.gcda` profile files** from real **PaperMC 1.21.4** + `StratumBench` + `HighLoadStressBench`.
+
+### 10.1 Build Time & Binary Footprint (`libjvm.so`)
+
+| Variant | Configure / Build Flags | Build Time (8 vCPU Zen 4) | `libjvm.so` Size |
+| :--- | :--- | ---: | ---: |
+| **Temurin 21.0.13.1** | Upstream baseline | — | 26 MB |
+| **Stratum `std`** | Default GCC `-O3` | 450 s (7m 30s) | 26 MB |
+| **Stratum `--lto`** | `--enable-jvm-feature-link-time-opt` (`-flto=auto`) | **426 s (7m 06s)** | **22 MB (-15.4%)** |
+| **Stratum `--lto --pgo`** | 2-Stage GCC PGO (`--pgo-paper-jar`, 1,518 `.gcda`) + LTO | 990 s (16m 30s) | **23 MB (-11.5%)** |
+
+### 10.2 Real PaperMC 1.21.4 Heavy 1,024-Chunk Server (`8G` Heap, `randomTickSpeed=60`, 320 Entities)
+
+| Configuration | Boot | Save 1,879 Chunks | 5s Avg MSPT | Final 10s Avg/Min/Max MSPT | GC Pauses | Avg GC Pause | Max GC Pause | Total GC Pause |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | 8.47 s | 1.54 s | 7.79 ms | 6.6 / 5.4 / 9.8 ms | 25 | 22.967 ms | 200.822 ms | 574.2 ms |
+| **Stratum `std` G1GC** | 8.56 s | 1.34 s | 7.56 ms | 6.3 / 5.3 / 9.2 ms | 22 | **9.104 ms** | **37.766 ms** | **200.3 ms** |
+| **Stratum `--lto` G1GC** | **8.16 s** | 1.38 s | 7.43 ms | 6.6 / 5.4 / 8.5 ms | 19 | 10.632 ms | 52.542 ms | 202.0 ms |
+| **Stratum `--lto --pgo` G1GC** | 8.35 s | 1.38 s | **7.18 ms (-7.8%)** | **6.1 / 5.2 / 8.1 ms** | 21 | 9.550 ms | **45.857 ms** | **200.6 ms (-65.1%)** |
+| **Temurin 21 GenZGC** | 10.60 s | 1.52 s | 9.09 ms | 8.9 / 5.6 / 17.6 ms | 41 | 0.010 ms | 0.020 ms | 0.4 ms |
+| **Stratum `std` GenZGC** | 11.99 s | 1.37 s | 8.97 ms | 7.1 / 6.0 / 9.4 ms | 33 | 0.010 ms | 0.015 ms | 0.3 ms |
+| **Stratum `--lto` GenZGC** | 11.17 s | 1.21 s | 8.34 ms | 6.9 / 5.8 / 8.2 ms | 42 | 0.008 ms | 0.020 ms | 0.3 ms |
+| **Stratum `--lto --pgo` GenZGC** | 11.52 s | **1.08 s (-28.9%)** | **8.29 ms (-8.8%)** | **6.7 / 5.7 / 9.0 ms (-24.7%)** | 39 | **0.008 ms** | **0.011 ms (11 µs!)** | **0.3 ms** |
+
+### 10.3 8-Thread High-Load Stress Highlights (`HighLoadStressBench --threads=8`, 4 GB GenZGC)
+
+| Workload | Temurin 21 GenZGC | Stratum `std` | Stratum `--lto` | Stratum `--lto --pgo` | Best Gain vs Temurin |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **8T Anvil 32 KB Round-Trip** | 48.0 MB/s | 325.4 MB/s | **326.0 MB/s** | 323.1 MB/s | **6.79×** |
+| **8T Netty `AES/CFB8` Decrypt** | 323.1 MB/s | 2,362.0 MB/s | **2,451.7 MB/s** | 2,355.0 MB/s | **7.59×** |
+| **8T NBT `writeUTF+readUTF`** | 31.48 M/s | 36.41 M/s | 36.47 M/s | **40.81 M/s** | **+29.6% (+12.1% over `std`)** |
+| **8T MC Tick Sim (Poly+RAM+atan2)** | 171.55 Mops/s (`64 B`) | 281.79 Mops/s (`24 B`) | 278.24 Mops/s (`24 B`) | **284.97 Mops/s (`24 B`, 140 ms GC)** | **+66.1%, -62.5% alloc** |
+| **8T `RecursiveLock(d=8)` + `idHash`** | 16.49 Mops/s | 40.80 Mops/s | 25.62 Mops/s | **49.77 Mops/s** | **3.02× (+22.0% over `std`)** |
+| **8T `DirectByteBuffer` Churn** | 161.8 K/s | 524.5 K/s | **529.4 K/s** | 498.5 K/s | **3.27×** |
+
+> **Empirical LTO + PGO Takeaway:** Both `--lto` and `--lto --pgo` deliver genuine, monotonic PaperMC 1.21.4 MSPT gains on top of Stratum's JVM patches (`7.79 → 7.56 → 7.43 → 7.18 ms` on G1GC; `9.09 → 8.97 → 8.34 → 8.29 ms` on GenZGC, with final-10s steady-state GenZGC MSPT dropping **-24.7%** vs Temurin and chunk save time dropping **-28.9%**) while shrinking `libjvm.so` by **12–15%**.
