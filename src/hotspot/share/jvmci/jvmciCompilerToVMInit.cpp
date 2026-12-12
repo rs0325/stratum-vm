@@ -40,6 +40,7 @@
 #include "jvmci/jvmciEnv.hpp"
 #include "jvmci/vmStructs_jvmci.hpp"
 #include "memory/universe.hpp"
+#include "oops/compressedKlass.hpp"
 #include "oops/compressedOops.hpp"
 #include "oops/klass.inline.hpp"
 #include "runtime/flags/jvmFlag.hpp"

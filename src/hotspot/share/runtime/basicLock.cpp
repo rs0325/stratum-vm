@@ -48,10 +48,10 @@ void BasicLock::print_on(outputStream* st, oop owner) const {
 void BasicLock::move_to(oop obj, BasicLock* dest) {
   // Check to see if we need to inflate the lock. This is only needed
   // if an object is locked using "this" lightweight monitor. In that
-  // case, the displaced_header() is unlocked/is_neutral, because the
+  // case, the displaced_header() is unlocked/neutral, because the
   // displaced_header() contains the header for the originally unlocked
   // object. However the lock could have already been inflated. But it
-  // does not matter, this inflation will just a no-op. For other cases,
+  // does not matter, this inflation will just be a no-op. For other cases,
   // the displaced header will be either 0x0 or 0x3, which are location
   // independent, therefore the BasicLock is free to move.
   //
@@ -75,7 +75,7 @@ void BasicLock::move_to(oop obj, BasicLock* dest) {
   // we'll leave that optimization for another time.
 
   if (LockingMode == LM_LEGACY) {
-    if (displaced_header().is_neutral()) {
+    if (displaced_header().is_unlocked()) {
       // The object is locked and the resulting ObjectMonitor* will also be
       // locked so it can't be async deflated until ownership is dropped.
       ObjectSynchronizer::inflate_helper(obj);

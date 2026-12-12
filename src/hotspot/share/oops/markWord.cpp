@@ -81,8 +81,8 @@ void markWord::print_on(outputStream* st, bool print_monitor_info) const {
     st->print(" locked(" INTPTR_FORMAT ")", value());
   } else {
     st->print(" mark(");
-    if (is_neutral()) {   // last bits = 01
-      st->print("is_neutral");
+    if (is_unlocked()) {   // last bits = 01
+      st->print("is_unlocked");
       if (has_no_hash()) {
         st->print(" no_hash");
       } else {

@@ -64,8 +64,8 @@ public class CompressedOops {
   private static synchronized void initialize(TypeDataBase db) {
     Type type = db.lookupType("CompressedOops");
 
-    baseField = type.getAddressField("_narrow_oop._base");
-    shiftField = type.getCIntegerField("_narrow_oop._shift");
+    baseField = type.getAddressField("_base");
+    shiftField = type.getCIntegerField("_shift");
   }
 
   public CompressedOops() {
