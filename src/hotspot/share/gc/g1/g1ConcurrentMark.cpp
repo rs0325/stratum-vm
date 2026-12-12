@@ -1117,7 +1117,10 @@ class G1UpdateRemSetTrackingBeforeRebuildTask : public WorkerTask {
 
       bool selected_for_rebuild;
       if (hr->is_humongous()) {
-        bool const is_live = _cm->contains_live_object(hr->humongous_start_region()->hrm_index());
+        HeapRegion* start_hr = hr->humongous_start_region();
+        bool const is_live = _cm->contains_live_object(start_hr->hrm_index())
+                             || start_hr->has_pinned_objects()
+                             || hr->has_pinned_objects();
         selected_for_rebuild = tracking_policy->update_humongous_before_rebuild(hr, is_live);
       } else {
         size_t const live_bytes = _cm->live_bytes(hr->hrm_index());
@@ -1277,6 +1280,10 @@ void G1ConcurrentMark::remark() {
     // All marking completed. Check bitmap now as we will start to reset TAMSes
     // in parallel below so that we can not do this in the After-Remark verification.
     _g1h->verifier()->verify_bitmap_clear(true /* above_tams_only */);
+
+    // Flush per-thread region pin caches before checking has_pinned_objects()
+    // during remembered set tracking update and empty region reclamation.
+    _g1h->flush_region_pin_cache();
 
     {
       GCTraceTime(Debug, gc, phases) debug("Update Remembered Set Tracking Before Rebuild", _gc_timer_cm);

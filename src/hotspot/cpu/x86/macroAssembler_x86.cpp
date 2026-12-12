@@ -9226,8 +9226,11 @@ void MacroAssembler::byte_array_inflate(Register src, Register dst, Register len
     testl(len, -16);
     jcc(Assembler::zero, below_threshold);
 
-    testl(len, -1 * AVX3Threshold);
-    jcc(Assembler::zero, avx3_threshold);
+    int avx3threshold = VM_Version::avx3_threshold();
+    if (avx3threshold != 0) {
+      testl(len, -1 * avx3threshold);
+      jcc(Assembler::zero, avx3_threshold);
+    }
 
     // In order to use only one arithmetic operation for the main loop we use
     // this pre-calculation
