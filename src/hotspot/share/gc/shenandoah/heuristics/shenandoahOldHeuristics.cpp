@@ -724,7 +724,7 @@ bool ShenandoahOldHeuristics::is_diagnostic() {
 }
 
 bool ShenandoahOldHeuristics::is_experimental() {
-  return true;
+  return false;
 }
 
 void ShenandoahOldHeuristics::choose_collection_set_from_regiondata(ShenandoahCollectionSet* set,

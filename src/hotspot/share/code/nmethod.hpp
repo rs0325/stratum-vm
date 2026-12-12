@@ -74,8 +74,26 @@ class nmethod : public CompiledMethod {
 
   uint64_t  _gc_epoch;
 
-  // To support simple linked-list chaining of nmethods:
-  nmethod*  _osr_link;         // from InstanceKlass::osr_nmethods_head
+  // To reduce header size union fields which usages do not overlap.
+  union {
+    // To support simple linked-list chaining of nmethods:
+    nmethod*  _osr_link;         // from InstanceKlass::osr_nmethods_head
+    struct {
+      // These are used for compiled synchronized native methods to
+      // locate the owner and stack slot for the BasicLock. They are
+      // needed because there is no debug information for compiled native
+      // wrappers and the oop maps are insufficient to allow
+      // frame::retrieve_receiver() to work. Currently they are expected
+      // to be byte offsets from the Java stack pointer for maximum code
+      // sharing between platforms. JVMTI's GetLocalInstance() uses these
+      // offsets to find the receiver for non-static native wrapper frames.
+      ByteSize _native_receiver_sp_offset;
+      ByteSize _native_basic_lock_sp_offset;
+    };
+  };
+
+  // nmethod's read-only data (allocated in C heap)
+  address _immutable_data;
 
   // STW two-phase nmethod root processing helpers.
   //
@@ -192,77 +210,66 @@ class nmethod : public CompiledMethod {
   oops_do_mark_link* volatile _oops_do_mark_link;
 
   // offsets for entry points
-  address _entry_point;                      // entry point with class check
-  address _verified_entry_point;             // entry point without class check
-  address _osr_entry_point;                  // entry point for on stack replacement
-
-  bool _is_unlinked;
+  address  _osr_entry_point;                 // entry point for on stack replacement
+  uint16_t _entry_offset;                    // entry point with class check
+  uint16_t _verified_entry_offset;           // entry point without class check
 
   // Shared fields for all nmethod's
-  int _entry_bci;      // != InvocationEntryBci if this nmethod is an on-stack replacement method
+  int _entry_bci;                            // != InvocationEntryBci if this nmethod is an on-stack replacement method
+  int _immutable_data_size;
+  int _skipped_instructions_size;            // Keep 32-bit int per JDK-8331253 / JDK-8333226
 
-  // Offsets for different nmethod parts
-  int  _exception_offset;
-  // Offset of the unwind handler if it exists
-  int _unwind_handler_offset;
-
-  int _consts_offset;
+  // _consts_offset == content_offset() because SECT_CONSTS is first in code buffer
   int _stub_offset;
-  int _oops_offset;                       // offset to where embedded oop table begins (inside data)
-  int _metadata_offset;                   // embedded meta data table
-  int _scopes_data_offset;
-  int _scopes_pcs_offset;
-  int _dependencies_offset;
-  int _handler_table_offset;
-  int _nul_chk_table_offset;
-#if INCLUDE_JVMCI
-  int _speculations_offset;
-  int _jvmci_data_offset;
-#endif
-  int _nmethod_end_offset;
-
-  int code_offset() const { return (address) code_begin() - header_begin(); }
-
+  int _exception_offset;
   // location in frame (offset for sp) that deopt can store the original
   // pc during a deopt.
   int _orig_pc_offset;
-
   int _compile_id;                           // which compilation made this nmethod
 
-  int _num_stack_arg_slots;                  // Number of arguments passed on the stack
+  // Offsets in immutable data section (relative to _immutable_data)
+  int _scopes_pcs_offset;
+  int _scopes_data_offset;
+#if INCLUDE_JVMCI
+  int _speculations_offset;
+#endif
+
+  // Offset (from insts_end) of the unwind handler if it exists
+  int16_t  _unwind_handler_offset;
+  // Number of arguments passed on the stack
+  uint16_t _num_stack_arg_slots;
+
+  // Offsets in mutable data section (relative to data_begin())
+  // _oops_offset == _data_offset
+  uint16_t _metadata_offset;                 // embedded meta data table
+#if INCLUDE_JVMCI
+  uint16_t _jvmci_data_offset;
+#endif
+
+  // Offsets in immutable data section (relative to _immutable_data)
+  // _dependencies_offset == 0
+  uint16_t _nul_chk_table_offset;
+  uint16_t _handler_table_offset;            // This table could be big in C1 code
+
+  CompLevel _comp_level;                     // compilation level (s1)
 
 #if INCLUDE_RTM_OPT
   // RTM state at compile time. Used during deoptimization to decide
   // whether to restart collecting RTM locking abort statistic again.
-  RTMState _rtm_state;
+  RTMState _rtm_state;                       // u1
 #endif
-
-  // These are used for compiled synchronized native methods to
-  // locate the owner and stack slot for the BasicLock. They are
-  // needed because there is no debug information for compiled native
-  // wrappers and the oop maps are insufficient to allow
-  // frame::retrieve_receiver() to work. Currently they are expected
-  // to be byte offsets from the Java stack pointer for maximum code
-  // sharing between platforms. JVMTI's GetLocalInstance() uses these
-  // offsets to find the receiver for non-static native wrapper frames.
-  ByteSize _native_receiver_sp_offset;
-  ByteSize _native_basic_lock_sp_offset;
-
-  CompLevel _comp_level;               // compilation level
 
   // Local state used to keep track of whether unloading is happening or not
   volatile uint8_t _is_unloading_state;
 
-  // protected by CodeCache_lock
-  bool _has_flushed_dependencies;      // Used for maintenance of dependencies (CodeCache_lock)
-
-  // used by jvmti to track if an event has been posted for this nmethod.
-  bool _load_reported;
-
   // Protected by CompiledMethod_lock
-  volatile signed char _state;         // {not_installed, in_use, not_used, not_entrant}
+  volatile signed char _state;               // {not_installed, in_use, not_used, not_entrant}
 
-  int _skipped_instructions_size;
+  uint8_t _has_flushed_dependencies:1,       // Used for maintenance of dependencies (CodeCache_lock)
+          _is_unlinked:1,                    // mark during class unloading
+          _load_reported:1;                  // used by jvmti to track if an event has been posted
+
+  int code_offset() const { return (address) code_begin() - header_begin(); }
 
   // For native wrappers
   nmethod(Method* method,
@@ -280,8 +287,10 @@ class nmethod : public CompiledMethod {
   nmethod(Method* method,
           CompilerType type,
           int nmethod_size,
+          int immutable_data_size,
           int compile_id,
           int entry_bci,
+          address immutable_data,
           CodeOffsets* offsets,
           int orig_pc_offset,
           DebugInformationRecorder *recorder,
@@ -356,6 +365,8 @@ class nmethod : public CompiledMethod {
     : CompiledMethod(),
       _native_receiver_sp_offset(in_ByteSize(-1)),
       _native_basic_lock_sp_offset(in_ByteSize(-1)),
+      _immutable_data(nullptr),
+      _immutable_data_size(0),
       _is_unloading_state(0) {}
 
 
@@ -375,46 +386,55 @@ class nmethod : public CompiledMethod {
   bool is_osr_method() const                      { return _entry_bci != InvocationEntryBci; }
 
   // boundaries for different parts
-  address consts_begin          () const          { return           header_begin() + _consts_offset        ; }
+  address consts_begin          () const          { return           content_begin()                        ; }
   address consts_end            () const          { return           code_begin()                           ; }
   address stub_begin            () const          { return           header_begin() + _stub_offset          ; }
-  address stub_end              () const          { return           header_begin() + _oops_offset          ; }
+  address stub_end              () const          { return           data_begin()                           ; }
   address exception_begin       () const          { return           header_begin() + _exception_offset     ; }
-  address unwind_handler_begin  () const          { return _unwind_handler_offset != -1 ? (header_begin() + _unwind_handler_offset) : nullptr; }
-  oop*    oops_begin            () const          { return (oop*)   (header_begin() + _oops_offset)         ; }
-  oop*    oops_end              () const          { return (oop*)   (header_begin() + _metadata_offset)     ; }
+  address unwind_handler_begin  () const          { return _unwind_handler_offset != -1 ? (insts_end() - _unwind_handler_offset) : nullptr; }
 
-  Metadata** metadata_begin   () const            { return (Metadata**)  (header_begin() + _metadata_offset)     ; }
-  Metadata** metadata_end     () const            { return (Metadata**)  _scopes_data_begin; }
+  // mutable data
+  oop*    oops_begin            () const          { return (oop*)        data_begin()                       ; }
+  oop*    oops_end              () const          { return (oop*)       (data_begin() + _metadata_offset)   ; }
+  Metadata** metadata_begin     () const          { return (Metadata**) (data_begin() + _metadata_offset)   ; }
+#if INCLUDE_JVMCI
+  Metadata** metadata_end       () const          { return (Metadata**) (data_begin() + _jvmci_data_offset) ; }
+  address jvmci_data_begin      () const          { return               data_begin() + _jvmci_data_offset  ; }
+  address jvmci_data_end        () const          { return               data_end()                         ; }
+#else
+  Metadata** metadata_end       () const          { return (Metadata**)  data_end()                         ; }
+#endif
 
-  address scopes_data_end       () const          { return           header_begin() + _scopes_pcs_offset    ; }
-  PcDesc* scopes_pcs_begin      () const          { return (PcDesc*)(header_begin() + _scopes_pcs_offset   ); }
-  PcDesc* scopes_pcs_end        () const          { return (PcDesc*)(header_begin() + _dependencies_offset) ; }
-  address dependencies_begin    () const          { return           header_begin() + _dependencies_offset  ; }
-  address dependencies_end      () const          { return           header_begin() + _handler_table_offset ; }
-  address handler_table_begin   () const          { return           header_begin() + _handler_table_offset ; }
-  address handler_table_end     () const          { return           header_begin() + _nul_chk_table_offset ; }
-  address nul_chk_table_begin   () const          { return           header_begin() + _nul_chk_table_offset ; }
+  // immutable data
+  address immutable_data_begin  () const          { return           _immutable_data                        ; }
+  address immutable_data_end    () const          { return           _immutable_data + _immutable_data_size ; }
+  address dependencies_begin    () const          { return           _immutable_data                        ; }
+  address dependencies_end      () const          { return           _immutable_data + _nul_chk_table_offset; }
+  address nul_chk_table_begin   () const          { return           _immutable_data + _nul_chk_table_offset; }
+  address nul_chk_table_end     () const          { return           _immutable_data + _handler_table_offset; }
+  address handler_table_begin   () const          { return           _immutable_data + _handler_table_offset; }
+  address handler_table_end     () const          { return           _immutable_data + _scopes_pcs_offset   ; }
+  PcDesc* scopes_pcs_begin      () const          { return (PcDesc*)(_immutable_data + _scopes_pcs_offset)  ; }
+  PcDesc* scopes_pcs_end        () const          { return (PcDesc*)(_immutable_data + _scopes_data_offset) ; }
 
   int skipped_instructions_size () const          { return           _skipped_instructions_size             ; }
 
 #if INCLUDE_JVMCI
-  address nul_chk_table_end     () const          { return           header_begin() + _speculations_offset  ; }
-  address speculations_begin    () const          { return           header_begin() + _speculations_offset  ; }
-  address speculations_end      () const          { return           header_begin() + _jvmci_data_offset   ; }
-  address jvmci_data_begin      () const          { return           header_begin() + _jvmci_data_offset    ; }
-  address jvmci_data_end        () const          { return           header_begin() + _nmethod_end_offset   ; }
+  address scopes_data_end       () const          { return           _immutable_data + _speculations_offset ; }
+  address speculations_begin    () const          { return           _immutable_data + _speculations_offset ; }
+  address speculations_end      () const          { return           immutable_data_end()                   ; }
 #else
-  address nul_chk_table_end     () const          { return           header_begin() + _nmethod_end_offset   ; }
+  address scopes_data_end       () const          { return           immutable_data_end()                   ; }
 #endif
 
   // Sizes
-  int oops_size         () const                  { return (address)  oops_end         () - (address)  oops_begin         (); }
-  int metadata_size     () const                  { return (address)  metadata_end     () - (address)  metadata_begin     (); }
-  int dependencies_size () const                  { return            dependencies_end () -            dependencies_begin (); }
+  int immutable_data_size() const                 { return _immutable_data_size; }
+  int oops_size          () const                 { return int((address)  oops_end         () - (address)  oops_begin         ()); }
+  int metadata_size      () const                 { return int((address)  metadata_end     () - (address)  metadata_begin     ()); }
+  int dependencies_size  () const                 { return int(           dependencies_end () -            dependencies_begin ()); }
 #if INCLUDE_JVMCI
-  int speculations_size () const                  { return            speculations_end () -            speculations_begin (); }
-  int jvmci_data_size   () const                  { return            jvmci_data_end   () -            jvmci_data_begin   (); }
+  int speculations_size  () const                 { return int(           speculations_end () -            speculations_begin ()); }
+  int jvmci_data_size    () const                 { return int(           jvmci_data_end   () -            jvmci_data_begin   ()); }
 #endif
 
   int     oops_count() const { assert(oops_size() % oopSize == 0, "");  return (oops_size() / oopSize) + 1; }
@@ -429,8 +449,8 @@ class nmethod : public CompiledMethod {
   bool scopes_pcs_contains   (PcDesc* addr) const { return scopes_pcs_begin   () <= addr && addr < scopes_pcs_end   (); }
 
   // entry points
-  address entry_point() const                     { return _entry_point;             } // normal entry point
-  address verified_entry_point() const            { return _verified_entry_point;    } // if klass is correct
+  address entry_point() const                     { return code_begin() + _entry_offset;          } // normal entry point
+  address verified_entry_point() const            { return code_begin() + _verified_entry_offset; } // if klass is correct
 
   // flag accessing and manipulation
   bool  is_not_installed() const                  { return _state == not_installed; }
@@ -699,14 +719,15 @@ public:
 
   // JVMTI's GetLocalInstance() support
   ByteSize native_receiver_sp_offset() {
+    assert(is_native_method(), "sanity");
     return _native_receiver_sp_offset;
   }
   ByteSize native_basic_lock_sp_offset() {
+    assert(is_native_method(), "sanity");
     return _native_basic_lock_sp_offset;
   }
 
   // support for code generation
-  static ByteSize verified_entry_point_offset() { return byte_offset_of(nmethod, _verified_entry_point); }
   static ByteSize osr_entry_point_offset()      { return byte_offset_of(nmethod, _osr_entry_point); }
   static ByteSize state_offset()                { return byte_offset_of(nmethod, _state); }
 

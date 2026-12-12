@@ -70,7 +70,7 @@ class VMThread: public NamedThread {
 
   static VMOperationTimeoutTask* _timeout_task;
 
-  static bool handshake_alot();
+  static bool handshake_or_safepoint_alot();
   static void setup_periodic_safepoint_if_needed();
 
   void evaluate_operation(VM_Operation* op);

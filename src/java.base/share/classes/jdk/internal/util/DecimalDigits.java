@@ -23,7 +23,7 @@
  * questions.
  */
 
-package java.util;
+package jdk.internal.util;
 
 import java.lang.invoke.MethodHandle;
 
@@ -34,29 +34,48 @@ import jdk.internal.vm.annotation.Stable;
  *
  * @since 21
  */
-final class DecimalDigits implements Digits {
-    @Stable
-    private static final short[] DIGITS;
+public final class DecimalDigits implements Digits {
 
     /**
-     * Singleton instance of DecimalDigits.
+     * Each element of the array represents the packaging of two ascii characters based on little endian:<p>
+     * <pre>
+     *      00 -> '0' | ('0' << 8) -> 0x3030
+     *      01 -> '0' | ('1' << 8) -> 0x3130
+     *      02 -> '0' | ('2' << 8) -> 0x3230
+     *
+     *     ...
+     *
+     *      10 -> '1' | ('0' << 8) -> 0x3031
+     *      11 -> '1' | ('1' << 8) -> 0x3131
+     *      12 -> '1' | ('2' << 8) -> 0x3231
+     *
+     *     ...
+     *
+     *      97 -> '9' | ('7' << 8) -> 0x3739
+     *      98 -> '9' | ('8' << 8) -> 0x3839
+     *      99 -> '9' | ('9' << 8) -> 0x3939
+     * </pre>
      */
-    static final Digits INSTANCE = new DecimalDigits();
+    @Stable
+    private static final short[] DIGITS;
 
     static {
         short[] digits = new short[10 * 10];
 
         for (int i = 0; i < 10; i++) {
-            short hi = (short) ((i + '0') << 8);
-
+            short hi = (short) (i + '0');
             for (int j = 0; j < 10; j++) {
-                short lo = (short) (j + '0');
+                short lo = (short) ((j + '0') << 8);
                 digits[i * 10 + j] = (short) (hi | lo);
             }
         }
-
         DIGITS = digits;
     }
+
+    /**
+     * Singleton instance of DecimalDigits.
+     */
+    public static final Digits INSTANCE = new DecimalDigits();
 
     /**
      * Constructor.
@@ -80,8 +99,8 @@ final class DecimalDigits implements Digits {
             value = q;
             int digits = DIGITS[r];
 
-            putCharMH.invokeExact(buffer, --index, digits & 0xFF);
             putCharMH.invokeExact(buffer, --index, digits >> 8);
+            putCharMH.invokeExact(buffer, --index, digits & 0xFF);
         }
 
         int iq, ivalue = (int)value;
@@ -90,8 +109,8 @@ final class DecimalDigits implements Digits {
             r = (iq * 100) - ivalue;
             ivalue = iq;
             int digits = DIGITS[r];
-            putCharMH.invokeExact(buffer, --index, digits & 0xFF);
             putCharMH.invokeExact(buffer, --index, digits >> 8);
+            putCharMH.invokeExact(buffer, --index, digits & 0xFF);
         }
 
         if (ivalue < 0) {
@@ -99,10 +118,10 @@ final class DecimalDigits implements Digits {
         }
 
         int digits = DIGITS[ivalue];
-        putCharMH.invokeExact(buffer, --index, digits & 0xFF);
+        putCharMH.invokeExact(buffer, --index, digits >> 8);
 
         if (9 < ivalue) {
-            putCharMH.invokeExact(buffer, --index, digits >> 8);
+            putCharMH.invokeExact(buffer, --index, digits & 0xFF);
         }
 
         if (negative) {
@@ -130,5 +149,14 @@ final class DecimalDigits implements Digits {
         }
 
         return 19 + sign;
+    }
+
+    /**
+     * For values from 0 to 99 return a short encoding a pair of ASCII-encoded digit characters in little-endian
+     * @param i value to convert
+     * @return a short encoding a pair of ASCII-encoded digit characters
+     */
+    public static short digitPair(int i) {
+        return DIGITS[i];
     }
 }

@@ -174,6 +174,42 @@ void StratumProfileConfig::apply_gc_ergo(Mode mode) {
   }
 #endif // INCLUDE_ZGC
 
+#if INCLUDE_SHENANDOAHGC
+  if (UseShenandoahGC) {
+    // On hybrid CPUs, scale ConcGCThreads from P-core logical CPUs instead of total CPUs
+    // so concurrent GC cycles do not oversubscribe slow E-cores.
+    if (p_cores > 0 && p_cores < total_cpus && FLAG_IS_DEFAULT(ConcGCThreads)) {
+      uint target_conc = MAX2(1u, static_cast<uint>(p_cores) / 4u);
+      if (!FLAG_IS_DEFAULT(ParallelGCThreads) && ParallelGCThreads > 0) {
+        target_conc = MIN2(target_conc, ParallelGCThreads);
+      }
+      FLAG_SET_ERGO(ConcGCThreads, target_conc);
+    }
+
+    if (server) {
+      // Dedicated servers avoid uncommit/recommit page-fault jitter under steady load.
+      FLAG_SET_ERGO_IF_DEFAULT(ShenandoahUncommit, false);
+      // Avoid artificial tick-thread pacing stalls on dedicated servers.
+      FLAG_SET_ERGO_IF_DEFAULT(ShenandoahPacing, false);
+    } else {
+      // Clients keep committed pages warm across gameplay pauses (30 min idle delay in ms).
+      FLAG_SET_ERGO_IF_DEFAULT(ShenandoahUncommitDelay, 1800000);
+      // Bound client allocation pacing delay to 2ms to protect frame pacing.
+      FLAG_SET_ERGO_IF_DEFAULT(ShenandoahPacingMaxDelay, 2);
+    }
+
+    // Provide extra headroom for Minecraft chunk-load and explosion allocation spikes.
+    FLAG_SET_ERGO_IF_DEFAULT(ShenandoahAllocSpikeFactor, 10);
+
+    // Give Minecraft's high-churn young allocation rate healthy headroom in generational mode.
+    if (ShenandoahGCMode != nullptr && strcmp(ShenandoahGCMode, "generational") == 0) {
+      if (FLAG_IS_DEFAULT(ShenandoahMinYoungPercentage)) {
+        FLAG_SET_ERGO(ShenandoahMinYoungPercentage, MIN2<uintx>(30, ShenandoahMaxYoungPercentage));
+      }
+    }
+  }
+#endif // INCLUDE_SHENANDOAHGC
+
   // Pre-touch heap pages on server profile (or fixed-size client heaps >= 2GB)
   // to avoid demand-zero page faults during live ticks/frames.
   if (server || (InitialHeapSize == MaxHeapSize && MaxHeapSize >= 2 * G)) {
@@ -312,21 +348,23 @@ jint StratumProfileConfig::apply_post_compiler() {
   }
   if (_detected_p_cores > 0 && _detected_p_cores < _detected_total_cpus) {
     log_info(stratum)("Stratum VM profile '%s' active: GC=%s MaxHeap=" SIZE_FORMAT "M "
-                      "CodeCache=" SIZE_FORMAT "M SystemMemoryBarrier=%s HybridPcores=%d/%d",
+                      "CodeCache=" SIZE_FORMAT "M CompactHeaders=%s SystemMemoryBarrier=%s HybridPcores=%d/%d",
                       mode_name(),
                       gc_name,
                       MaxHeapSize / M,
                       ReservedCodeCacheSize / M,
+                      UseCompactObjectHeaders ? "on" : "off",
                       UseSystemMemoryBarrier ? "on" : "off",
                       _detected_p_cores,
                       _detected_total_cpus);
   } else {
     log_info(stratum)("Stratum VM profile '%s' active: GC=%s MaxHeap=" SIZE_FORMAT "M "
-                      "CodeCache=" SIZE_FORMAT "M SystemMemoryBarrier=%s",
+                      "CodeCache=" SIZE_FORMAT "M CompactHeaders=%s SystemMemoryBarrier=%s",
                       mode_name(),
                       gc_name,
                       MaxHeapSize / M,
                       ReservedCodeCacheSize / M,
+                      UseCompactObjectHeaders ? "on" : "off",
                       UseSystemMemoryBarrier ? "on" : "off");
   }
 

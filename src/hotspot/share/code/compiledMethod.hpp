@@ -150,15 +150,8 @@ protected:
     deoptimize_done
   };
 
-  volatile DeoptimizationStatus _deoptimization_status; // Used for stack deoptimization
   // Used to track in which deoptimize handshake this method will be deoptimized.
   uint64_t                      _deoptimization_generation;
-
-  // set during construction
-  unsigned int _has_unsafe_access:1;         // May fault due to unsafe access.
-  unsigned int _has_method_handle_invokes:1; // Has this method MethodHandle invokes?
-  unsigned int _has_wide_vectors:1;          // Preserve wide vectors at safepoints
-  unsigned int _has_monitors:1;              // Fastpath monitor detection for continuations
 
   Method*   _method;
   address _scopes_data_begin;
@@ -173,6 +166,14 @@ protected:
   ExceptionCache * volatile _exception_cache;
 
   void* _gc_data;
+
+  // set during construction
+  uint8_t _has_unsafe_access:1,         // May fault due to unsafe access.
+          _has_method_handle_invokes:1, // Has this method MethodHandle invokes?
+          _has_wide_vectors:1,          // Preserve wide vectors at safepoints
+          _has_monitors:1;              // Fastpath monitor detection for continuations
+
+  volatile DeoptimizationStatus _deoptimization_status; // Used for stack deoptimization
 
   virtual void purge(bool free_code_cache_data, bool unregister_nmethod) = 0;
 

@@ -183,6 +183,7 @@ public:
   address content_end() const         { return _code_end; } // _code_end == _content_end is true for all types of blobs for now, it is also checked in the constructor
   address code_begin() const          { return _code_begin;    }
   address code_end() const            { return _code_end; }
+  address data_begin() const          { return header_begin() + _data_offset; }
   address data_end() const            { return _data_end;      }
 
   // This field holds the beginning of the const section in the old code buffer.

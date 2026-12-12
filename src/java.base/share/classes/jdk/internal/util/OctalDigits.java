@@ -23,35 +23,35 @@
  * questions.
  */
 
-package java.util;
+package jdk.internal.util;
 
 import java.lang.invoke.MethodHandle;
 
 import jdk.internal.vm.annotation.Stable;
 
 /**
- * Digits class for hexadecimal digits.
+ * Digits class for octal digits.
  *
  * @since 21
  */
-final class HexDigits implements Digits {
+public final class OctalDigits implements Digits {
     @Stable
     private static final short[] DIGITS;
 
     /**
-     * Singleton instance of HexDigits.
+     * Singleton instance of OctalDigits.
      */
-    static final Digits INSTANCE = new HexDigits();
+    public static final Digits INSTANCE = new OctalDigits();
 
     static {
-        short[] digits = new short[16 * 16];
+        short[] digits = new short[8 * 8];
 
-        for (int i = 0; i < 16; i++) {
-            short hi = (short) ((i < 10 ? i + '0' : i - 10 + 'a') << 8);
+        for (int i = 0; i < 8; i++) {
+            short lo = (short) (i + '0');
 
-            for (int j = 0; j < 16; j++) {
-                short lo = (short) (j < 10 ? j + '0' : j - 10 + 'a');
-                digits[(i << 4) + j] = (short) (hi | lo);
+            for (int j = 0; j < 8; j++) {
+                short hi = (short) ((j + '0') << 8);
+                digits[(i << 3) + j] = (short) (hi | lo);
             }
         }
 
@@ -61,24 +61,24 @@ final class HexDigits implements Digits {
     /**
      * Constructor.
      */
-    private HexDigits() {
+    private OctalDigits() {
     }
 
     @Override
     public int digits(long value, byte[] buffer, int index,
                       MethodHandle putCharMH) throws Throwable {
-        while ((value & ~0xFF) != 0) {
-            int digits = DIGITS[(int) (value & 0xFF)];
-            value >>>= 8;
-            putCharMH.invokeExact(buffer, --index, digits & 0xFF);
+        while ((value & ~0x3F) != 0) {
+            int digits = DIGITS[(int) (value & 0x3F)];
+            value >>>= 6;
             putCharMH.invokeExact(buffer, --index, digits >> 8);
+            putCharMH.invokeExact(buffer, --index, digits & 0xFF);
         }
 
-        int digits = DIGITS[(int) (value & 0xFF)];
-        putCharMH.invokeExact(buffer, --index, digits & 0xFF);
+        int digits = DIGITS[(int) (value & 0x3F)];
+        putCharMH.invokeExact(buffer, --index, digits >> 8);
 
-        if (0xF < value) {
-            putCharMH.invokeExact(buffer, --index, digits >> 8);
+        if (7 < value) {
+            putCharMH.invokeExact(buffer, --index, digits & 0xFF);
         }
 
         return index;
@@ -86,7 +86,6 @@ final class HexDigits implements Digits {
 
     @Override
     public int size(long value) {
-        return value == 0 ? 1 :
-                67 - Long.numberOfLeadingZeros(value) >> 2;
+        return (66 - Long.numberOfLeadingZeros(value)) / 3;
     }
 }
