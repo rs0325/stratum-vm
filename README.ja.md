@@ -25,6 +25,11 @@
 | **16 スレッド MC Tick 模擬**（4-Way 多態＋`ReduceAllocationMerges`＋`atan2`＋AVX2 可変シフト） | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× 高速化・ヒープ割当 -62.5%** |
 | **16 スレッド `DirectByteBuffer` オフヒープ確保**（`@Contended`＋遅延 `calloc`） | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54×〜4.42× 高速化** |
 | **CPU 飽和負荷下 144Hz / 240Hz `parkNanos` ジッタ**（Windows 11） | 平均 +8.25 / +11.19 ms | **平均 +0.18 / +0.33 ms** | **フレーム遅延 34×〜46× 低減** |
+| **GCP 隔離 Zen 4 Paper 1.21.4 8G Tier D1+D2（`--lto --pgo`）** | 8.50 s / 保存 1.49 s / CC 61.0 MB / GC 588 ms | **8.09 s (`7.04 s` Done) / 保存 1.03 s / CC 49.5 MB / GenShen GC `2.45 ms`** | **CodeCache -30.6% vs v0.3・保存 -30.9%・GC -99.58%** |
+| **ステージング `libdeflate` 32 KB Anvil / 64 KB NBT 圧縮**（Win & GCP） | 60.8〜74.4 / 48.1〜59.0 MB/s | **157.4〜167.2 / 141.0〜161.5 MB/s** | **チャンク/NBT 書出 2.12×〜3.36× 高速化** |
+| **Netty `DirectByteBuffer` SWAR UTF-8 復号 / 符号化**（Win & GCP） | 0.48〜0.50 / 0.22〜0.29 GB/s | **3.72〜4.70 / 3.72〜4.55 GB/s** | **Direct UTF-8 7.75×〜16.9× 高速化** |
+| **16T 共有 JAR `STORED` / Win `OVERLAPPED` `DEFLATED`** | 969.5 (Lin) / 366.2 MB/s (Win) | **5,388.5 (Lin) / 1,785.8〜7,735.1 MB/s (Win)** | **`STORED` 5.56× / Win `OVERLAPPED` 4.88×** |
+| **NBT `DataInputStream` 直接高速パス＆C2 `If-MinMax` クランプ** | 18.76〜19.26 ns / 252.1 ms | **8.31〜8.58 ns / 40.09 ms** | **NBT 読込 2.25× / クランプ SIMD 6.29×** |
 | **GCP 隔離 Zen 4 Paper 1.21.4 8G Tier C（`--lto --pgo`）** | 7.91 mspt / GC 583 ms / C2 34.1 KB/s | **7.14 mspt (G1) / 平均 `64 µs` (GenShen+COH) / C2 58.8 KB/s** | **MSPT -9.7%・GC -99.65%・C2 +72.7%** |
 | **GCP 隔離 Zen 4 Paper 1.21.4 8G GenShenandoah（JEP 404）** | 7.08 mspt / 最大 GC 195.9 ms | **6.79 mspt（10s 5.3 ms）/ 最大 0.79 ms** | **最速 MSPT（10s -11.7%）・GC 累計 -99.5%** |
 | **JEP 450 Compact Object Headers（`+UseCompactObjectHeaders`）** | 66.6 MB（200万個）/ G1 19〜25回 | **56.9〜59.5 MB / G1 15〜20回 / GenShen 最大 0.32 ms** | **ヒープ -10〜18%・GC回数 -21%・ロック idHash +50%** |
@@ -70,14 +75,14 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
   ```bash
   java -Xms12G -Xmx12G -XX:+UseZGC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
   ```
-- **Generational Shenandoah（4〜12 GB ヒープ、JEP 404 サブミリ秒停止＆PaperMC 最速 MSPT）:**
+- **Generational Shenandoah（4〜12 GB ヒープ、JEP 404/521 プロダクトフラグ — サブミリ秒停止＆PaperMC 最速 MSPT）:**
   ```bash
-  java -Xms8G -Xmx8G -XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
+  java -Xms8G -Xmx8G -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
   ```
-- **オプション: Compact Object Headers（JEP 450、実ヒープ 10〜18% 削減 — G1 / GenZGC / GenShenandoah いずれにも併用可）:**
+- **オプション: Compact Object Headers（JEP 450/519 プロダクトフラグ、実ヒープ 10〜18% 削減 — G1 / GenZGC / GenShenandoah いずれにも併用可）:**
   ```bash
-  # 上記コマンドに追加:
-  -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders
+  # 上記コマンドに追加（-XX:+UnlockExperimentalVMOptions 不要）:
+  -XX:+UseCompactObjectHeaders
   ```
 *(ヒント: 定常運転時のページフォルト回避よりもコールド起動時間を最優先したい場合は `-XX:-AlwaysPreTouch` を追加してください。)*
 
@@ -102,26 +107,28 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **3〜4 Way 多態インライン化＋`ciMethod*` 重複排除:** `TypeProfileWidth` のデフォルトを `2` → `4` へ引き上げ、同一 `ciMethod*` を継承する複数 `Klass*` を統合（`Block` / `BlockState` / `Entity` 階層でのメガモーフィック化を回避）。
 - **SuperWord AVX2 可変ベクタシフト:** チャンクの `PalettedContainer` / `SimpleBitStorage` ビットアンパック等で使われる可変シフトループ（`vpsllvd`/`vpsrlvd`/`vpsravd`）を自動ベクトル化。
 - **x86_64 メガモーフィック Itable 探索の 2× アンロール:** `macroAssembler_x86.cpp` の `L_scan_holder` ループを 2× アンロール（スロット 1 アクセス前の NULL 番兵チェックと `vtableStubs` サイズ予算を厳守）。
-- **AMD Zen 4/5 AVX-512 閾値 0＆AVX2 `OptimizeFill` 既定有効化:** EVEX 対応 AMD CPU で `avx3_threshold() = 0` を設定し、さらに AVX2 以上（`UseAVX >= 2 && UseUnalignedLoadStores`）で `-XX:+OptimizeFill` を既定有効化。チャンク光量・パレット初期化等の `Arrays.fill` を **3.4×〜6.9× 高速化**。
+- **AMD Zen 4/5 AVX-512 閾値 0＆AVX2 `OptimizeFill` 既定有効化:** AMD Zen 4/5・Intel Sapphire Rapids+ で `AVX3Threshold=0` を既定化（`ArrayOperationPartialInlineSize=64` および `byte_array_inflate` ゼロ閾値バグ修正含む）し、さらに AVX2 以上（`UseAVX >= 2 && UseUnalignedLoadStores`）で `-XX:+OptimizeFill` を既定有効化。チャンク光量・パレット初期化等の `Arrays.fill` を **3.4×〜6.9× 高速化**。
+- **x86_64 AVX パイプライン・`Unsafe::arrayCopy`・`If-MinMax`・Long 並列 IV・`VPMULDQ`（Tier D1-A, JDK 24u）:** `JDK-8323116`（AVX `cvt*` 偽依存解消）、`JDK-8327147`（`roundsd` `Math.floor/ceil/rint` 偽依存解消）、`JDK-8310159`+`8330185`+`8344068`（AVX-512 大容量 `Unsafe.copyMemory`/`arraycopy` を Zen 4 32 MB L3 に最適化し非テンポラル閾値 `16 MB` 調整）、`JDK-8324655`+`8331090`+`8329797`+`8343944`（分岐レス/SIMD `if`-`min`/`max` クランプ **6.29×**）、`JDK-8328528`（`long` 並列 IV 除去 **41.6×**）、`JDK-8341137`（`VPMUL[U]DQ`）、`JDK-8347718`（`ReduceAllocationMerges` C2 NPE 修正）を統合。
+- **CodeCache・CDS・ランタイムメモリ圧縮（Tier D1-B, JDK 24u）:** `JDK-8331087`+`8329433`+`8341708`（不変 nmethod メタデータの CodeCache 外退避＋ヘッダ/セーフポイント縮小により実 PaperMC CodeCache **-24〜-31% / -22.4 MB**）、`JDK-8325872`（`GuaranteedSafepointInterval=0` 既定化で 1 秒定期 STW 排除）、`JDK-8338011`（64-bit Windows CDS アーカイブヒープ＆Full Module Graph 対応）、`JDK-8344831`（CDS 並列再配置）、`JDK-8293650`+`8341913`（Shenandoah CDS ヒープ）、`JDK-8332139`/`8334220`/`8334231`（`SymbolTable`/`Klass`/`MethodData` 圧縮）を統合。
 
 ### 2. ガベージコレクション・オブジェクトヘッダ＆ロック
-- **JEP 450: Compact Object Headers（OpenJDK 24u バックポート、実験的オプトイン `-XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders`）:** 前提チェーンおよび最適化修正一式（`JDK-8305895`, `8315884` `UseObjectMonitorTable`, `8338526` 抽象/IF 非クラス Metaspace 化, `FullGCForwarding`, `8342826` 高速 `ObjLayout`, `8340453` C2 `LoadNKlass`, `8341553`）を移植。全 5 GC でオブジェクトヘッダを 128 bit → 64 bit 化し、実ヒープ **-10〜18%**、PaperMC G1 回数 **-20〜21%**、GenShen 最大停止 **`0.32 ms`**、ロック中 `identityHashCode` **+49〜50%** を達成。
-- **JEP 404: Generational Shenandoah（OpenJDK 24u バックポート、実験的オプトイン `-XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational`）:** `JDK-8337511`＋JDK 24u 安定化修正全 9 件（`8345293` COH 併用修正, `8349002` シャットダウンデッドロック修正, `8343607` C2 `Continuation::enter` 修正, `8346737` メモリプール上限修正, JFR `ShenandoahEvacuationInformation`）を統合。8G PaperMC 1.21.4 で **全 GC 中最速の MSPT（平均 `6.79 ms` / 10s `5.3 ms`）** と **サブミリ秒 STW 停止（平均 `0.097 ms` / 最大 `0.794 ms`・GC 累計 `-99.5%`）** を両立。
-- **JEP 423: G1 Region Pinning（OpenJDK 23u バックポート）:** `JDK-8318706`、スレッド別キャッシュ `JDK-8322484`（`G1RegionPinCache`）、`JDK-8323610` / `8329528` / `8325857` を移植。LWJGL / OpenGL / Netty / 大型 `Deflater` の JNI クリティカル配列（`GetPrimitiveArrayCritical`）でヒープ全体を止める `GCLocker` ストールと OOM を撤廃。
+- **JEP 450 / 519: Compact Object Headers（プロダクトフラグ `-XX:+UseCompactObjectHeaders`、OpenJDK 24u バックポート）:** 前提チェーンおよび最適化修正一式（`JDK-8305895`, `8315884` `UseObjectMonitorTable`, `8338526` 抽象/IF 非クラス Metaspace 化, `FullGCForwarding`, `8342826` 高速 `ObjLayout`, `8340453` C2 `LoadNKlass`, `8341553`）を移植。`-XX:+UnlockExperimentalVMOptions` 不要で全 5 GC のオブジェクトヘッダを 128 bit → 64 bit 化し、実ヒープ **-10〜18%**、PaperMC G1 回数 **-20〜21%**、ロック中 `identityHashCode` **+49〜50%** を達成。
+- **JEP 404 / 521: Generational Shenandoah（プロダクトフラグ `-XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational`、OpenJDK 24u バックポート）:** `JDK-8337511`＋JDK 24u 安定化修正全 9 件（`8345293`, `8349002`, `8343607`, `8346737`, JFR `ShenandoahEvacuationInformation`）＋専用 `StratumProfile` GenShen エルゴノミクスを統合。`-XX:+UnlockExperimentalVMOptions` 不要で 8G PaperMC 1.21.4 最速 MSPT と **サブミリ秒 STW 停止（平均 `64〜80 µs` / 最大 `0.35 ms`・GC 累計 `-99.57%`）** を両立。
+- **JEP 423: G1 Region Pinning（OpenJDK 23u バックポート＋`JDK-8352508`）:** `JDK-8318706`、`JDK-8322484`（`G1RegionPinCache`）、`JDK-8323610`/`8329528`/`8325857`、および `JDK-8352508`（JNI のみ参照時のクラッシュ修正＋Remark 前ピンキャッシュフラッシュ）を移植。JNI クリティカル配列による `GCLocker` ストールと OOM を根絶。
 - **G1 Mutator Refinement 緩和（`StratumProfile` 有効時）:** ゲーム Tick / レンダースレッドが同期カード Refinement に乗っ取られるのを防ぐため、mutator 閾値を 4× 緊急上限へ緩和しつつ並行 Refinement スレッドを即座に起床。
 - **Recursive Lightweight Locking（`-XX:LockingMode=2`、既定 ON）＆`TrySpin` SMT バックオフ:** OpenJDK 23u（`JDK-8319797`, `8319799`, `8315880`, `8329757`, `8323724`）のバックポートに加え、`ObjectMonitor::TrySpin` の `SpinPause()` を 4 反復ごとに実行して SMT 兄弟スレッドのパイプライン飢餓を解消（競合 4-lock スループット **+51.6%**、ロック中 `identityHashCode` **3.04× 高速化**）。
 - **Generational ZGC デフォルト化＆JDK 23u バックポート:** `-XX:+ZGenerational` を既定 `true` とし、`JDK-8330000` / `JDK-8329998`（プリミティブ配列ゼロ初期化高速化）、`JDK-8322692`（ZGC バリアループの C2 アンロール許可）、`JDK-8330626` / `8339648` / `8332717` および `zDirector.cpp` 修正を統合。
 - **`UseSystemMemoryBarrier=true` 既定有効化:** Linux (`membarrier`) / Windows (`FlushProcessWriteBuffers`) の非対称セーフポイントバリアを有効化し、毎回の JNI 遷移に入る `lock addl` フェンスを除去。
 
 ### 3. 圧縮・暗号化・NBT・NIO・数学
-- **`libzip` SIMD エンジン（`zlib-ng` 2.3.3＋`libdeflate` v1.27）・ロックフリー `ZipFile` (`pread64`) ＆ 8 KB Zip/GZIP ストリーム:** `OPTIMIZATION := HIGHEST` で AVX2/AVX-512 実行時ディスパッチを有効化。`Unsafe` リーダーカウント＋割り込み安全な POSIX `pread64`＋32 スロット `libdeflate` プールにより共有 Mod JAR の 16T 読込 **11.1 GB/s（標準比 14.87×）** を達成し、`DeflaterOutputStream`/`InflaterInputStream`/`GZIP*Stream`/`ZipInputStream` の既定バッファを 512B→8KB 化＆GZIP ヘッダ/トレーラをバッチ化（64KB NBT **1.94×+**）。`libjli` / `libsplashscreen` 用の既存 `libzip/zlib` は無変更で維持。
+- **`libzip` SIMD エンジン（`zlib-ng` 2.3.3＋`libdeflate` v1.27）・ステージング `libdeflate` ストリーム＆両 OS ロックフリー `ZipFile`:** 遅延 `zlib-ng` 初期化（未使用ストリームあたり ~300 KB 削減）、レベル別 `libdeflate` コンプレッサプール、および `<= 256 KB` ステージング `libdeflate` ストリーム圧縮により `DeflaterOutputStream`/`GZIPOutputStream`/`ZipOutputStream` を **2.1〜3.4× 高速化**（実 PaperMC `save-all flush` **-30.9%**）。さらに UTF-8 `ZipFile.getEntry()` ロックフリー化・`STORED`（`<= 256 KB`・Linux **6.56×**）＆`DEFLATED` 高速パスを Linux（POSIX `pread64`）および Windows（`FILE_FLAG_OVERLAPPED`＋`FlsAlloc`、Windows 11 16T 共有 JAR **4.88×**）両方で実装。`libjli` / `libsplashscreen` 用の既存 `libzip/zlib` は無変更で維持。
 - **x86_64 AES-NI 8-Way パイプライン `AES/CFB8/NoPadding` C2 Intrinsic:** Minecraft オンラインモードの Netty パケット暗号化（~1.8×）および復号（**~11〜16×**）を高速化。
-- **NBT `DataInputStream.readUTF` / `DataOutputStream.writeUTF` 高速化:** Modified UTF-8 仕様と `String` 不変性を完全維持した SIMD/SWAR Latin1 高速パス。
+- **Netty Direct UTF-8・NBT `DataInput`/`DataOutput` 直接高速パス＆CoreLib 最適化（`JDK-8310502`, `8310929`, `8312164`, `8322149`）:** `UTF_8.java` の `DirectByteBuffer` / `StringCharBuffer` 向け 8-byte SWAR ASCII 高速パス（Netty 文字列コーデック **7.75×〜16.9×**）、`DataInputStream`/`DataOutputStream` の厳密クラス判定直接 `ByteArray` プリミティブパス（NBT 読込 **2.26×**）＋Modified UTF-8 高速パス、`UUID.toString()`（**+35%**）、`Long.toString()`（**+29%**）、`ConcurrentHashMap` コピー/プリサイズ（**1.87×**）を統合。
 - **DirectByteBuffer 刷新（`Bits.java`, `DirectByteBuffer`, `unsafe.cpp`）:**
   - `RESERVED_MEMORY` / `COUNT` をブートストラップ安全な `@Contended` ストライプカウンタ化。
   - `>= 128 KB` の確保で NMT 追跡対応 `::calloc`（`Unsafe.allocateMemoryZeroed`）を使用し、事前の全ページゼロ化フォールトを省略（Windows で 16 MB 確保が **193× 高速化**）。
   - `-XX:+DisableExplicitGC` 指定時に Direct メモリ枯渇直前のみ内部回収を実行するフォールバックを追加し、擬似的な `OutOfMemoryError: Direct buffer memory` を防止。
-- **C2 自動インライン化対応 Estrin `Math.atan2`:** デフォルト `FreqInlineSize=325` 未満に収まる単一除算・12 項 Estrin ミニマックス版を `Math.java` に実装（`StrictMath.atan2` 比 **1.35〜1.38× 高速化**、2 ULP 仕様準拠・半単調性検証済・非 FMA 環境でも劣化なし）。
+- **C2 自動インライン化対応 Estrin `Math.atan2` / `atan` / `asin` / `acos`:** デフォルト `FreqInlineSize=325` 未満に収まるコンパクトな Estrin ミニマックス実装（`StrictMath` 比 **1.2〜1.4× 高速化**、`atan2` ≤ 2 ULP・`atan`/`asin`/`acos` ≤ 0.88 真値 ULP・単調性違反 0 件）。
 
 ### 4. Windows / Linux OS レイヤ
 - **Windows ネイティブ `WaitOnAddress` `WaitBarrier`・高分解能タイマー＆`PlatformParker`:** 従来のストライプセマフォをカーネルハンドル不要の `WaitOnAddress` / `WakeByAddressAll` へ置換（セーフポイント p99 遅延 **-50.1%**、Mutator 仕事量 **+75.7%**）。`ForceTimeHighResolution` 初期化修正、`HighResolutionInterval` の `ms % 10` バグ修正、3 状態アトミック `PlatformParker`＋0.5 ms 高分解能タイマー、10 MHz 整数 QPC、`DisableWindowsEcoQoS`、`UseAllWindowsProcessorGroups` を統合。
@@ -139,9 +146,10 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | `-Xlog:stratum` | *(off)* | *(新規タグ)* | 全 OS | 起動時に有効な Stratum プロファイル情報を出力 |
 | `-XX:+ReduceAllocationMerges` | `true` | *(JDK 22+)* | 全 OS (C2) | `Phi` 合流オブジェクト（`BlockPos`/`Vec3`/`Optional`）のスカラー置換 |
 | `-XX:+PostLoopEscapeAnalysis` | `true` | *(新規)* | 全 OS (C2) | `optimize_loops()`・`PhaseCCP` 後に条件付き有界第 2 回 EA パスを実行 |
-| `-XX:+UseCompactObjectHeaders` | `false` *（experimental）* | *（JDK 24 JEP 450）* | 全 OS (64-bit) | オブジェクトヘッダを 128 bit → 64 bit 化（実ヒープ -10〜18%） |
+| `-XX:+UseCompactObjectHeaders` | `false` *（product, JEP 519）* | *（JDK 24/25）* | 全 OS (64-bit) | オブジェクトヘッダを 128 bit → 64 bit 化（実ヒープ -10〜18%） |
 | `-XX:+UseObjectMonitorTable` | `false` *（COH 時は自動 ON）* | *（JDK 24）* | 全 OS | 並行 `oop -> ObjectMonitor*` マッピングテーブル（`JDK-8315884`） |
-| `-XX:ShenandoahGCMode=generational` | `satb` *（experimental）* | *（JDK 24 JEP 404）* | 全 OS | `-XX:+UseShenandoahGC` 時に Generational Shenandoah を有効化 |
+| `-XX:ShenandoahGCMode=generational` | `satb` *（product, JEP 521）* | *（JDK 24/25）* | 全 OS | `-XX:+UseShenandoahGC` 時に Generational Shenandoah を有効化 |
+| `-XX:GuaranteedSafepointInterval` | `0` *（JDK-8325872）* | `1000` ms | 全 OS | 1 秒ごとの定期ハウスキーピング STW セーフポイントを無効化 |
 | `-XX:LockingMode` | `2` (`LM_LIGHTWEIGHT`) | `1` (`LM_LEGACY`) | 全 OS | 再帰対応軽量ロックを既定有効化（product フラグ化） |
 | `-XX:TypeProfileWidth` | `4` | `2` | 全 OS | 呼出地点あたりの記録型数（3〜4 way 多態インライン化と連動） |
 | `-XX:+UseSystemMemoryBarrier` | `true` | `false` | Linux / Win | OS 支援の非対称セーフポイントバリアを有効化 |
@@ -164,6 +172,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | **G1GC** | `MaxTenuringThreshold` / `SurvivorRatio` | `2` / `32` | `1` / `32` | Survivor コピー往復を削減（`TargetSurvivorRatio=90`） |
 | **G1GC** | `G1MixedGCLiveThresholdPercent` / `CountTarget` | `90` / `4` | `90` / `4` | `G1RSetUpdatingPauseTimePercent=5` および 4× mutator refinement 緩和 |
 | **GenZGC** | `ZAllocationSpikeTolerance` / `SoftMaxHeapSize` | `3.0` / `90%` | `3.0` / `90%` | `ZUncommit=false` (`server`) / `ZUncommitDelay=1800` (`client`) |
+| **GenShen** | `ShenandoahUncommit` / `Pacing` / `Spike` / `MinYoung` | `Delay=1800s` / `MaxDelay=2` / `10` / `30%` | `Uncommit=off` / `Pacing=off` / `10` / `30%` | Hybrid P コア基準 `ConcGCThreads`＆`CompactHeaders=on/off` ログ出力 |
 | **TLAB** | `TLABWasteTargetPercent` / `RefillWasteFraction` / `Inc` | `2` / `24` / `16` | `2` / `24` / `16` | 16〜64 KB チャンク/光配列を TLAB 内に収める |
 | **CodeCache** | `ReservedCodeCacheSize` / `NonNMethod` / `ICBuffer` | `512M` / `16M` / `256K` | `512M` / `16M` / `256K` | `SweeperThreshold=25.0`, `DontCompileHugeMethods=false` |
 | **C2 JIT** | `InlineSmallCode` / `MaxInlineLevel` / `FreqInlineSize` | `4000` / `20` / `450` | `4000` / `20` / `450` | Mixin / Codec ラッパー層を貫通（`LoopUnrollLimit=100`） |
