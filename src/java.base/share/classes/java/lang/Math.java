@@ -237,7 +237,26 @@ public final class Math {
      * @return  the arc sine of the argument.
      */
     public static double asin(double a) {
-        return StrictMath.asin(a); // default impl. delegates to StrictMath
+        double x = abs(a);
+        if (!(x >= 0x1p-27 && x < 1.0)) {
+            return (x < 0x1p-27) ? a : StrictMath.asin(a);
+        }
+        // Branchless reduction into t in [0, 0.25]; 14-term depth-4 Estrin minimax polynomial (< 1 ULP, semi-monotonic).
+        boolean large = x >= 0.5;
+        double tl = (1.0 - x) * 0.5;
+        double t = large ? tl : x * x;
+        double s = sqrt(tl);
+        double t2 = t * t;
+        double t4 = t2 * t2;
+        double q0 = (ASIN_C0 + t * ASIN_C1) + t2 * (ASIN_C2 + t * ASIN_C3);
+        double q1 = (ASIN_C4 + t * ASIN_C5) + t2 * (ASIN_C6 + t * ASIN_C7);
+        double q2 = (ASIN_C8 + t * ASIN_C9) + t2 * (ASIN_C10 + t * ASIN_C11);
+        double r = t * ((q0 + t4 * q1) + (t4 * t4) * (q2 + t4 * (ASIN_C12 + t * ASIN_C13)));
+        double w = (float) s;
+        double c2 = (2.0 * (tl - w * w)) / (s + w);
+        double u = (ATAN2_PI4_HI - 2.0 * w) + (ATAN2_PI2_LO - 2.0 * s * r);
+        double res = large ? (ATAN2_PI4_HI + (u - c2)) : (x + x * r);
+        return (a < 0.0) ? -res : res;
     }
 
     /**
@@ -255,7 +274,27 @@ public final class Math {
      * @return  the arc cosine of the argument.
      */
     public static double acos(double a) {
-        return StrictMath.acos(a); // default impl. delegates to StrictMath
+        double x = abs(a);
+        if (!(x < 1.0)) {
+            return (a == 1.0) ? 0.0 : StrictMath.acos(a);
+        }
+        // Branchless reduction into t in [0, 0.25]; 14-term depth-4 Estrin minimax polynomial (< 1 ULP, semi-monotonic).
+        boolean large = x >= 0.5;
+        double tl = (1.0 - x) * 0.5;
+        double t = large ? tl : a * a;
+        double s = sqrt(tl);
+        double t2 = t * t;
+        double t4 = t2 * t2;
+        double q0 = (ASIN_C0 + t * ASIN_C1) + t2 * (ASIN_C2 + t * ASIN_C3);
+        double q1 = (ASIN_C4 + t * ASIN_C5) + t2 * (ASIN_C6 + t * ASIN_C7);
+        double q2 = (ASIN_C8 + t * ASIN_C9) + t2 * (ASIN_C10 + t * ASIN_C11);
+        double r = t * ((q0 + t4 * q1) + (t4 * t4) * (q2 + t4 * (ASIN_C12 + t * ASIN_C13)));
+        double w = (float) s;
+        double c = (tl - w * w) / (s + w);
+        double resPos = 2.0 * (w + (c + s * r));
+        double resNeg = PI - 2.0 * (s + (s * r - ATAN2_PI2_LO));
+        double resSmall = ATAN2_PI2_HI - (a - (ATAN2_PI2_LO - a * r));
+        return large ? ((a < 0.0) ? resNeg : resPos) : resSmall;
     }
 
     /**
@@ -276,7 +315,43 @@ public final class Math {
      * @return  the arc tangent of the argument.
      */
     public static double atan(double a) {
-        return StrictMath.atan(a); // default impl. delegates to StrictMath
+        double x = abs(a);
+        if (!(x >= 0x1p-27 && x < 0x1p66)) {
+            return (x < 0x1p-27) ? a : StrictMath.atan(a);
+        }
+        // FdLibm 5-interval reduction into |x| <= 7/16 with exact numerators (< 1 ULP, semi-monotonic).
+        double hi = 0.0, lo = 0.0;
+        if (x >= 0.4375) {
+            if (x < 1.1875) {
+                if (x < 0.6875) {
+                    x = (2.0 * x - 1.0) / (2.0 + x);
+                    hi = ATAN_05_HI;
+                    lo = ATAN_05_LO;
+                } else {
+                    x = (x - 1.0) / (x + 1.0);
+                    hi = ATAN2_PI4_HI;
+                    lo = ATAN2_PI4_LO;
+                }
+            } else if (x < 2.4375) {
+                x = (x - 1.5) / (1.0 + 1.5 * x);
+                hi = ATAN_15_HI;
+                lo = ATAN_15_LO;
+            } else {
+                x = -1.0 / x;
+                hi = ATAN2_PI2_HI;
+                lo = ATAN2_PI2_LO;
+            }
+        }
+        // 11-term Estrin minimax polynomial on |x| <= 7/16 (depth 4, zero array loads, fast with or without FMA).
+        double z = x * x;
+        double z2 = z * z;
+        double z4 = z2 * z2;
+        double q0 = z2 * (z * ATAN_T3 + ATAN_T2) + (z * ATAN_T1 + ATAN_T0);
+        double q1 = z2 * (z * ATAN_T7 + ATAN_T6) + (z * ATAN_T5 + ATAN_T4);
+        double q2 = z2 * ATAN_T10 + (z * ATAN_T9 + ATAN_T8);
+        double poly = (x * z) * (z4 * (z4 * q2 + q1) + q0);
+        double res = hi - ((poly - lo) - x);
+        return (a < 0.0) ? -res : res;
     }
 
     /**
@@ -670,6 +745,39 @@ public final class Math {
     private static final double ATAN2_C21      =  0x1.74ddd408bb4c1p-5;
     private static final double ATAN2_C23      = -0x1.1b33b923aa954p-5;
     private static final double ATAN2_C25      =  0x1.0ad36a455cafbp-6;
+
+    // FdLibm Atan constants for 5-interval reduction and degree-23 polynomial on |x| <= 7/16.
+    private static final double ATAN_05_HI     =  0x1.dac670561bb4fp-2;
+    private static final double ATAN_05_LO     =  0x1.a2b7f222f65e2p-56;
+    private static final double ATAN_15_HI     =  0x1.f730bd281f69bp-1;
+    private static final double ATAN_15_LO     =  0x1.007887af0cbbdp-56;
+    private static final double ATAN_T0        =  0x1.555555555550dp-2;
+    private static final double ATAN_T1        = -0x1.999999998ebc4p-3;
+    private static final double ATAN_T2        =  0x1.24924920083ffp-3;
+    private static final double ATAN_T3        = -0x1.c71c6fe231671p-4;
+    private static final double ATAN_T4        =  0x1.745cdc54c206ep-4;
+    private static final double ATAN_T5        = -0x1.3b0f2af749a6dp-4;
+    private static final double ATAN_T6        =  0x1.10d66a0d03d51p-4;
+    private static final double ATAN_T7        = -0x1.dde2d52defd9ap-5;
+    private static final double ATAN_T8        =  0x1.97b4b24760debp-5;
+    private static final double ATAN_T9        = -0x1.2b4442c6a6c2fp-5;
+    private static final double ATAN_T10       =  0x1.0ad3ae322da11p-6;
+
+    // 14-term minimax Chebyshev polynomial for (asin(sqrt(t))/sqrt(t) - 1) / t on t in [0, 0.25].
+    private static final double ASIN_C0        =  0x1.5555555555555p-3;
+    private static final double ASIN_C1        =  0x1.3333333333334p-4;
+    private static final double ASIN_C2        =  0x1.6db6db6db65a8p-5;
+    private static final double ASIN_C3        =  0x1.f1c71c72a8007p-6;
+    private static final double ASIN_C4        =  0x1.6e8ba29be8e9dp-6;
+    private static final double ASIN_C5        =  0x1.1c4ed2824cca2p-6;
+    private static final double ASIN_C6        =  0x1.c996c07ccbef2p-7;
+    private static final double ASIN_C7        =  0x1.7ab853e2bde73p-7;
+    private static final double ASIN_C8        =  0x1.3db1fa43f6e5dp-7;
+    private static final double ASIN_C9        =  0x1.23b9a2ce4d7fep-7;
+    private static final double ASIN_C10       =  0x1.2fc888adfe7e3p-8;
+    private static final double ASIN_C11       =  0x1.007440c2626c1p-6;
+    private static final double ASIN_C12       = -0x1.c06025db835ep-7;
+    private static final double ASIN_C13       =  0x1.abe961aafa7f1p-6;
 
     /**
      * Returns the value of the first argument raised to the power of the

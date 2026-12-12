@@ -320,6 +320,13 @@ public class DataInputStream extends FilterInputStream implements DataInput {
      * @see        java.io.FilterInputStream#in
      */
     public final short readShort() throws IOException {
+        InputStream in = this.in;
+        Class<?> cls = in.getClass();
+        if (cls == BufferedInputStream.class) {
+            return ((BufferedInputStream) in).readShortDirect(readBuffer);
+        } else if (cls == ByteArrayInputStream.class) {
+            return ((ByteArrayInputStream) in).readShortDirect();
+        }
         readFully(readBuffer, 0, 2);
         return ByteArray.getShort(readBuffer, 0);
     }
@@ -342,8 +349,7 @@ public class DataInputStream extends FilterInputStream implements DataInput {
      * @see        java.io.FilterInputStream#in
      */
     public final int readUnsignedShort() throws IOException {
-        readFully(readBuffer, 0, 2);
-        return ByteArray.getUnsignedShort(readBuffer, 0);
+        return readShort() & 0xFFFF;
     }
 
     /**
@@ -364,8 +370,7 @@ public class DataInputStream extends FilterInputStream implements DataInput {
      * @see        java.io.FilterInputStream#in
      */
     public final char readChar() throws IOException {
-        readFully(readBuffer, 0, 2);
-        return ByteArray.getChar(readBuffer, 0);
+        return (char) readShort();
     }
 
     /**
@@ -386,6 +391,13 @@ public class DataInputStream extends FilterInputStream implements DataInput {
      * @see        java.io.FilterInputStream#in
      */
     public final int readInt() throws IOException {
+        InputStream in = this.in;
+        Class<?> cls = in.getClass();
+        if (cls == BufferedInputStream.class) {
+            return ((BufferedInputStream) in).readIntDirect(readBuffer);
+        } else if (cls == ByteArrayInputStream.class) {
+            return ((ByteArrayInputStream) in).readIntDirect();
+        }
         readFully(readBuffer, 0, 4);
         return ByteArray.getInt(readBuffer, 0);
     }
@@ -408,6 +420,13 @@ public class DataInputStream extends FilterInputStream implements DataInput {
      * @see        java.io.FilterInputStream#in
      */
     public final long readLong() throws IOException {
+        InputStream in = this.in;
+        Class<?> cls = in.getClass();
+        if (cls == BufferedInputStream.class) {
+            return ((BufferedInputStream) in).readLongDirect(readBuffer);
+        } else if (cls == ByteArrayInputStream.class) {
+            return ((ByteArrayInputStream) in).readLongDirect();
+        }
         readFully(readBuffer, 0, 8);
         return ByteArray.getLong(readBuffer, 0);
     }
@@ -431,8 +450,7 @@ public class DataInputStream extends FilterInputStream implements DataInput {
      * @see        java.lang.Float#intBitsToFloat(int)
      */
     public final float readFloat() throws IOException {
-        readFully(readBuffer, 0, 4);
-        return ByteArray.getFloat(readBuffer, 0);
+        return Float.intBitsToFloat(readInt());
     }
 
     /**
@@ -454,8 +472,7 @@ public class DataInputStream extends FilterInputStream implements DataInput {
      * @see        java.lang.Double#longBitsToDouble(long)
      */
     public final double readDouble() throws IOException {
-        readFully(readBuffer, 0, 8);
-        return ByteArray.getDouble(readBuffer, 0);
+        return Double.longBitsToDouble(readLong());
     }
 
     private char[] lineBuffer;

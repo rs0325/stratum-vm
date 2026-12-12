@@ -26,10 +26,15 @@
 package sun.nio.cs;
 
 import jdk.internal.access.JavaLangAccess;
+import jdk.internal.access.JavaNioAccess;
 import jdk.internal.access.SharedSecrets;
+import jdk.internal.misc.Unsafe;
+import sun.nio.ch.DirectBuffer;
 
+import java.lang.ref.Reference;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.CharBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
@@ -84,6 +89,12 @@ public final class UTF_8 extends Unicode {
     }
 
     private static final JavaLangAccess JLA = SharedSecrets.getJavaLangAccess();
+
+    // Lazy holder so UTF_8.<clinit> during early VM bootstrap does not trigger java.nio.Buffer initialization.
+    private static final class DirectAccess {
+        static final Unsafe UNSAFE = Unsafe.getUnsafe();
+        static final JavaNioAccess NIO_ACCESS = SharedSecrets.getJavaNioAccess();
+    }
 
     private static class Decoder extends CharsetDecoder {
 
@@ -319,9 +330,185 @@ public final class UTF_8 extends Unicode {
             return xflow(src, sp, sl, dst, dp, 0);
         }
 
+        private static void decodeDirectToArrayASCII(ByteBuffer src, long srcAddr, CharBuffer dst) {
+            int sp = src.position();
+            int sl = src.limit();
+            int doff = dst.arrayOffset();
+            int dpos = dst.position();
+            int dl = dst.limit();
+            int len = Math.min(sl - sp, dl - dpos);
+            if (len <= 0) {
+                return;
+            }
+            char[] da = dst.array();
+            int dp = doff + dpos;
+            int startSp = sp;
+            int end8 = sp + (len & ~7);
+            int endAll = sp + len;
+            Unsafe u = DirectAccess.UNSAFE;
+            try {
+                if (!u.isBigEndian()) {
+                    long baseOff = Unsafe.ARRAY_CHAR_BASE_OFFSET;
+                    while (sp < end8) {
+                        long w = u.getLongUnaligned(null, srcAddr + sp);
+                        if ((w & 0x8080_8080_8080_8080L) != 0L) {
+                            break;
+                        }
+                        long x0 = (long) (int) w;
+                        x0 = (x0 | (x0 << 16)) & 0x0000_FFFF_0000_FFFFL;
+                        x0 = (x0 | (x0 << 8))  & 0x00FF_00FF_00FF_00FFL;
+                        long x1 = w >>> 32;
+                        x1 = (x1 | (x1 << 16)) & 0x0000_FFFF_0000_FFFFL;
+                        x1 = (x1 | (x1 << 8))  & 0x00FF_00FF_00FF_00FFL;
+                        long dOff = baseOff + ((long) dp << 1);
+                        u.putLongUnaligned(da, dOff, x0);
+                        u.putLongUnaligned(da, dOff + 8L, x1);
+                        sp += 8;
+                        dp += 8;
+                    }
+                } else {
+                    while (sp < end8) {
+                        long w = u.getLongUnaligned(null, srcAddr + sp, false);
+                        if ((w & 0x8080_8080_8080_8080L) != 0L) {
+                            break;
+                        }
+                        int lo = (int) w;
+                        int hi = (int) (w >>> 32);
+                        da[dp]     = (char) (lo & 0xFF);
+                        da[dp + 1] = (char) ((lo >>> 8) & 0xFF);
+                        da[dp + 2] = (char) ((lo >>> 16) & 0xFF);
+                        da[dp + 3] = (char) (lo >>> 24);
+                        da[dp + 4] = (char) (hi & 0xFF);
+                        da[dp + 5] = (char) ((hi >>> 8) & 0xFF);
+                        da[dp + 6] = (char) ((hi >>> 16) & 0xFF);
+                        da[dp + 7] = (char) (hi >>> 24);
+                        sp += 8;
+                        dp += 8;
+                    }
+                }
+                while (sp < endAll) {
+                    byte b = u.getByte(null, srcAddr + sp);
+                    if (b < 0) {
+                        break;
+                    }
+                    da[dp++] = (char) b;
+                    sp++;
+                }
+            } finally {
+                Reference.reachabilityFence(src);
+            }
+            if (sp != startSp) {
+                src.position(sp);
+                dst.position(dp - doff);
+            }
+        }
+
+        private static void decodeDirectToDirectASCII(ByteBuffer src, long srcAddr,
+                                                      CharBuffer dst, long dstAddr) {
+            int sp = src.position();
+            int sl = src.limit();
+            int dp = dst.position();
+            int dl = dst.limit();
+            int len = Math.min(sl - sp, dl - dp);
+            if (len <= 0) {
+                return;
+            }
+            long srcStart = srcAddr + sp;
+            long srcEnd = srcStart + len;
+            long dstStart = dstAddr + ((long) dp << 1);
+            long dstEnd = dstStart + ((long) len << 1);
+            if (Long.compareUnsigned(dstStart, srcEnd) < 0
+                    && Long.compareUnsigned(dstEnd, srcStart) > 0) {
+                return;
+            }
+            int startSp = sp;
+            int end8 = sp + (len & ~7);
+            int endAll = sp + len;
+            boolean dstBigEndian = (dst.order() == ByteOrder.BIG_ENDIAN);
+            Unsafe u = DirectAccess.UNSAFE;
+            try {
+                if (dstBigEndian) {
+                    while (sp < end8) {
+                        long w = u.getLongUnaligned(null, srcAddr + sp, false);
+                        if ((w & 0x8080_8080_8080_8080L) != 0L) {
+                            break;
+                        }
+                        long c03 = ((w & 0xFFL) << 48)
+                                 | (((w >>> 8)  & 0xFFL) << 32)
+                                 | (((w >>> 16) & 0xFFL) << 16)
+                                 | ((w >>> 24)  & 0xFFL);
+                        long c47 = (((w >>> 32) & 0xFFL) << 48)
+                                 | (((w >>> 40) & 0xFFL) << 32)
+                                 | (((w >>> 48) & 0xFFL) << 16)
+                                 | (w >>> 56);
+                        long dOff = dstAddr + ((long) dp << 1);
+                        u.putLongUnaligned(null, dOff, c03, true);
+                        u.putLongUnaligned(null, dOff + 8L, c47, true);
+                        sp += 8;
+                        dp += 8;
+                    }
+                } else {
+                    while (sp < end8) {
+                        long w = u.getLongUnaligned(null, srcAddr + sp, false);
+                        if ((w & 0x8080_8080_8080_8080L) != 0L) {
+                            break;
+                        }
+                        long c03 = (w & 0xFFL)
+                                 | (((w >>> 8)  & 0xFFL) << 16)
+                                 | (((w >>> 16) & 0xFFL) << 32)
+                                 | (((w >>> 24) & 0xFFL) << 48);
+                        long c47 = ((w >>> 32) & 0xFFL)
+                                 | (((w >>> 40) & 0xFFL) << 16)
+                                 | (((w >>> 48) & 0xFFL) << 32)
+                                 | ((w >>> 56) << 48);
+                        long dOff = dstAddr + ((long) dp << 1);
+                        u.putLongUnaligned(null, dOff, c03, false);
+                        u.putLongUnaligned(null, dOff + 8L, c47, false);
+                        sp += 8;
+                        dp += 8;
+                    }
+                }
+                while (sp < endAll) {
+                    byte b = u.getByte(null, srcAddr + sp);
+                    if (b < 0) {
+                        break;
+                    }
+                    u.putCharUnaligned(null, dstAddr + ((long) dp << 1), (char) b, dstBigEndian);
+                    sp++;
+                    dp++;
+                }
+            } finally {
+                Reference.reachabilityFence(src);
+                Reference.reachabilityFence(dst);
+            }
+            if (sp != startSp) {
+                src.position(sp);
+                dst.position(dp);
+            }
+        }
+
         private CoderResult decodeBufferLoop(ByteBuffer src,
                                              CharBuffer dst)
         {
+            if (src instanceof DirectBuffer sdb) {
+                if (dst.hasArray()) {
+                    if (DirectAccess.NIO_ACCESS.bufferSegment(src) == null) {
+                        long srcAddr = sdb.address();
+                        if (srcAddr != 0L) {
+                            decodeDirectToArrayASCII(src, srcAddr, dst);
+                        }
+                    }
+                } else if (dst instanceof DirectBuffer ddb && !dst.isReadOnly()) {
+                    if (DirectAccess.NIO_ACCESS.bufferSegment(src) == null
+                            && DirectAccess.NIO_ACCESS.bufferSegment(dst) == null) {
+                        long srcAddr = sdb.address();
+                        long dstAddr = ddb.address();
+                        if (srcAddr != 0L && dstAddr != 0L) {
+                            decodeDirectToDirectASCII(src, srcAddr, dst, dstAddr);
+                        }
+                    }
+                }
+            }
             int mark = src.position();
             int limit = src.limit();
             while (mark < limit) {
@@ -510,9 +697,263 @@ public final class UTF_8 extends Unicode {
             return CoderResult.UNDERFLOW;
         }
 
+        private static void encodeArrayToDirectASCII(CharBuffer src, ByteBuffer dst, long dstAddr) {
+            int soff = src.arrayOffset();
+            int spos = src.position();
+            int sl = src.limit();
+            int dp = dst.position();
+            int dl = dst.limit();
+            int len = Math.min(sl - spos, dl - dp);
+            if (len <= 0) {
+                return;
+            }
+            char[] sa = src.array();
+            int sp = soff + spos;
+            int startDp = dp;
+            int end8 = sp + (len & ~7);
+            int endAll = sp + len;
+            Unsafe u = DirectAccess.UNSAFE;
+            try {
+                if (!u.isBigEndian()) {
+                    long baseOff = Unsafe.ARRAY_CHAR_BASE_OFFSET;
+                    while (sp < end8) {
+                        long sOff = baseOff + ((long) sp << 1);
+                        long w0 = u.getLongUnaligned(sa, sOff);
+                        long w1 = u.getLongUnaligned(sa, sOff + 8L);
+                        if (((w0 | w1) & 0xFF80_FF80_FF80_FF80L) != 0L) {
+                            break;
+                        }
+                        long a0 = (w0 | (w0 >>> 8)) & 0x0000_FFFF_0000_FFFFL;
+                        long a1 = (w1 | (w1 >>> 8)) & 0x0000_FFFF_0000_FFFFL;
+                        int lo = (int) (a0 | (a0 >>> 16));
+                        int hi = (int) (a1 | (a1 >>> 16));
+                        u.putLongUnaligned(null, dstAddr + dp, (long) lo | ((long) hi << 32));
+                        sp += 8;
+                        dp += 8;
+                    }
+                } else {
+                    while (sp < end8) {
+                        int c0 = sa[sp];
+                        int c1 = sa[sp + 1];
+                        int c2 = sa[sp + 2];
+                        int c3 = sa[sp + 3];
+                        int c4 = sa[sp + 4];
+                        int c5 = sa[sp + 5];
+                        int c6 = sa[sp + 6];
+                        int c7 = sa[sp + 7];
+                        if (((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) & 0xFF80) != 0) {
+                            break;
+                        }
+                        int lo = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+                        int hi = c4 | (c5 << 8) | (c6 << 16) | (c7 << 24);
+                        long packed = (long) lo | ((long) hi << 32);
+                        u.putLongUnaligned(null, dstAddr + dp, packed, false);
+                        sp += 8;
+                        dp += 8;
+                    }
+                }
+                while (sp < endAll) {
+                    char c = sa[sp];
+                    if (c >= 0x80) {
+                        break;
+                    }
+                    u.putByte(null, dstAddr + dp, (byte) c);
+                    sp++;
+                    dp++;
+                }
+            } finally {
+                Reference.reachabilityFence(dst);
+            }
+            if (dp != startDp) {
+                src.position(sp - soff);
+                dst.position(dp);
+            }
+        }
+
+        private static void encodeDirectCharToDirectASCII(CharBuffer src, ByteBuffer dst, long dstAddr) {
+            int sp = src.position();
+            int sl = src.limit();
+            int dp = dst.position();
+            int dl = dst.limit();
+            int len = Math.min(sl - sp, dl - dp);
+            if (len <= 0) {
+                return;
+            }
+            long sAddr = DirectAccess.NIO_ACCESS.getBufferAddress(src);
+            if (sAddr != 0L) {
+                long srcStart = sAddr + ((long) sp << 1);
+                long srcEnd = srcStart + ((long) len << 1);
+                long dstStart = dstAddr + dp;
+                long dstEnd = dstStart + len;
+                if (Long.compareUnsigned(dstStart, srcEnd) < 0
+                        && Long.compareUnsigned(dstEnd, srcStart) > 0) {
+                    return;
+                }
+            }
+            int startDp = dp;
+            int end8 = sp + (len & ~7);
+            int endAll = sp + len;
+            Unsafe u = DirectAccess.UNSAFE;
+            try {
+                while (sp < end8) {
+                    int c0 = src.get(sp);
+                    int c1 = src.get(sp + 1);
+                    int c2 = src.get(sp + 2);
+                    int c3 = src.get(sp + 3);
+                    int c4 = src.get(sp + 4);
+                    int c5 = src.get(sp + 5);
+                    int c6 = src.get(sp + 6);
+                    int c7 = src.get(sp + 7);
+                    if (((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) & 0xFF80) != 0) {
+                        break;
+                    }
+                    int lo = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+                    int hi = c4 | (c5 << 8) | (c6 << 16) | (c7 << 24);
+                    long packed = (long) lo | ((long) hi << 32);
+                    u.putLongUnaligned(null, dstAddr + dp, packed, false);
+                    sp += 8;
+                    dp += 8;
+                }
+                while (sp < endAll) {
+                    char c = src.get(sp);
+                    if (c >= 0x80) {
+                        break;
+                    }
+                    u.putByte(null, dstAddr + dp, (byte) c);
+                    sp++;
+                    dp++;
+                }
+            } finally {
+                Reference.reachabilityFence(dst);
+            }
+            if (dp != startDp) {
+                src.position(sp);
+                dst.position(dp);
+            }
+        }
+
+        private static void encodeBufferToDirectASCII(CharBuffer src, ByteBuffer dst, long dstAddr) {
+            int sp = src.position();
+            int sl = src.limit();
+            int dp = dst.position();
+            int dl = dst.limit();
+            int len = Math.min(sl - sp, dl - dp);
+            if (len <= 0) {
+                return;
+            }
+            int startDp = dp;
+            int end8 = sp + (len & ~7);
+            int endAll = sp + len;
+            Unsafe u = DirectAccess.UNSAFE;
+            try {
+                while (sp < end8) {
+                    int c0 = src.get(sp);
+                    int c1 = src.get(sp + 1);
+                    int c2 = src.get(sp + 2);
+                    int c3 = src.get(sp + 3);
+                    int c4 = src.get(sp + 4);
+                    int c5 = src.get(sp + 5);
+                    int c6 = src.get(sp + 6);
+                    int c7 = src.get(sp + 7);
+                    if (((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) & 0xFF80) != 0) {
+                        break;
+                    }
+                    int lo = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+                    int hi = c4 | (c5 << 8) | (c6 << 16) | (c7 << 24);
+                    long packed = (long) lo | ((long) hi << 32);
+                    u.putLongUnaligned(null, dstAddr + dp, packed, false);
+                    sp += 8;
+                    dp += 8;
+                }
+                while (sp < endAll) {
+                    char c = src.get(sp);
+                    if (c >= 0x80) {
+                        break;
+                    }
+                    u.putByte(null, dstAddr + dp, (byte) c);
+                    sp++;
+                    dp++;
+                }
+            } finally {
+                Reference.reachabilityFence(dst);
+            }
+            if (dp != startDp) {
+                src.position(sp);
+                dst.position(dp);
+            }
+        }
+
+        private static void encodeBufferToArrayASCII(CharBuffer src, ByteBuffer dst) {
+            int sp = src.position();
+            int sl = src.limit();
+            int doff = dst.arrayOffset();
+            int dpos = dst.position();
+            int dl = dst.limit();
+            int len = Math.min(sl - sp, dl - dpos);
+            if (len <= 0) {
+                return;
+            }
+            byte[] da = dst.array();
+            int dp = doff + dpos;
+            int startSp = sp;
+            int end8 = sp + (len & ~7);
+            int endAll = sp + len;
+            while (sp < end8) {
+                int c0 = src.get(sp);
+                int c1 = src.get(sp + 1);
+                int c2 = src.get(sp + 2);
+                int c3 = src.get(sp + 3);
+                int c4 = src.get(sp + 4);
+                int c5 = src.get(sp + 5);
+                int c6 = src.get(sp + 6);
+                int c7 = src.get(sp + 7);
+                if (((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) & 0xFF80) != 0) {
+                    break;
+                }
+                da[dp]     = (byte) c0;
+                da[dp + 1] = (byte) c1;
+                da[dp + 2] = (byte) c2;
+                da[dp + 3] = (byte) c3;
+                da[dp + 4] = (byte) c4;
+                da[dp + 5] = (byte) c5;
+                da[dp + 6] = (byte) c6;
+                da[dp + 7] = (byte) c7;
+                sp += 8;
+                dp += 8;
+            }
+            while (sp < endAll) {
+                char c = src.get(sp);
+                if (c >= 0x80) {
+                    break;
+                }
+                da[dp++] = (byte) c;
+                sp++;
+            }
+            if (sp != startSp) {
+                src.position(sp);
+                dst.position(dp - doff);
+            }
+        }
+
         private CoderResult encodeBufferLoop(CharBuffer src,
                                              ByteBuffer dst)
         {
+            if (dst instanceof DirectBuffer ddb && !dst.isReadOnly()) {
+                if (DirectAccess.NIO_ACCESS.bufferSegment(dst) == null) {
+                    long dstAddr = ddb.address();
+                    if (dstAddr != 0L) {
+                        if (src.hasArray()) {
+                            encodeArrayToDirectASCII(src, dst, dstAddr);
+                        } else if (src instanceof DirectBuffer) {
+                            encodeDirectCharToDirectASCII(src, dst, dstAddr);
+                        } else {
+                            encodeBufferToDirectASCII(src, dst, dstAddr);
+                        }
+                    }
+                }
+            } else if (dst.hasArray() && DirectAccess.NIO_ACCESS.getBufferBase(src) != dst.array()) {
+                encodeBufferToArrayASCII(src, dst);
+            }
             int mark = src.position();
             while (src.hasRemaining()) {
                 char c = src.get();
