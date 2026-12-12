@@ -25,6 +25,8 @@ Measured on **AMD Ryzen 7 5700X (8C/16T)** across **Windows 11 x64** (vs Eclipse
 | **16T MC Tick Sim** (4-Way Poly + `ReduceAllocationMerges` + `atan2` + AVX2 VarShift) | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× faster, -62.5% alloc** |
 | **16T `DirectByteBuffer` Off-Heap Churn** (`@Contended` + lazy `calloc`) | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54× – 4.42× faster** |
 | **144 Hz / 240 Hz `parkNanos` Under CPU Load** (Windows 11) | +8.25 / +11.19 ms avg | **+0.18 / +0.33 ms avg** | **34× – 46× lower frame jitter** |
+| **Isolated GCP Zen 4 Paper 1.21.4 8G G1 (JEP 475 Late Barriers)** | 7.30 mspt / 184.5 ms max GC | **6.86 mspt / 39.4 ms max GC** | **-6.0% MSPT (-29.4% tail), +12.8% C2 speed** |
+| **JEP 475 G1 Late-Barrier C2 Warmup & Ref-Store Throughput** | 60.6 ms / 761–872 M/s | **36.9–45.9 ms / 938–1,276 M/s** | **-26–36% warmup, +32–34% C2, +24–46% stores** |
 | **Isolated GCP Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1 (`--lto --pgo`)** | 7.79 mspt / 200.8 ms max GC | **7.18 mspt / 45.9 ms max GC** | **-7.8% MSPT, -65.1% GC sum (<50 ms!)** |
 | **Isolated GCP Zen 4 Paper 1.21.4 8G GenZGC (`--lto --pgo`)** | 9.09 mspt / 1.52 s chunk save | **8.29 mspt (11 µs max) / 1.08 s** | **-8.8% MSPT (-24.7% 10s), -28.9% save** |
 | **Isolated GCP Zen 4 8T Anvil Chunk / AES-CFB8 Decrypt** | 48.0 / 323.1 MB/s | **326.0 / 2,451.7 MB/s** | **6.79× Chunk / 7.59× AES Dec** |
@@ -83,6 +85,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 ## Key Optimizations
 
 ### 1. C2 JIT Compiler
+- **JEP 475: Late Barrier Expansion for G1 (backported from JDK 24u):** Includes `JDK-8334060`, `JDK-8330262`, `JDK-8341525`, `JDK-8339303`, `JDK-8343067` plus shared C2 late-barrier infrastructure (`JDK-8330153`, `8330685`, `8331418`, `8332527`) and x86_64 `g1_x86_64.ad` rules. Defers G1 pre/post barrier expansion until after register allocation, accelerating PaperMC 1.21.4 C2 compilation speed by **+12.8%** (`-11.1%` Regalloc, `-16.3%` Escape Analysis), cutting 56-class warmup by **26–36%**, raising pointer-store throughput by **+24–46%**, and dropping PaperMC 1.21.4 heavy-server MSPT by **-5.9%** (`-29.4%` tail spikes).
 - **Reduce Allocation Merges (`-XX:+ReduceAllocationMerges`, default ON) & Post-Loop Escape Analysis (`-XX:+PostLoopEscapeAnalysis`, default ON):** Backported from OpenJDK 23u (`JDK-8287061`, `JDK-8316991` + 18 fixes) plus a bounded conditional 2nd Escape Analysis pass after `optimize_loops()` and `PhaseCCP` (with `EliminateAllocationArraySizeLimit=128` under `StratumProfile`). Scalar-replaces `Phi`-merged `BlockPos`/`Vec3`/`Optional` and post-unroll/post-unswitch/post-CCP arrays (`0.00 B/op`, up to **38.7× faster**).
 - **3–4 Way Polymorphic Inlining with `ciMethod*` Deduplication:** Raises `TypeProfileWidth` default `2` → `4` and deduplicates multiple receiver `Klass*` types that resolve to the same `ciMethod*` (preventing megamorphic collapse in `Block` / `BlockState` / `Entity` hierarchies).
 - **SuperWord AVX2 Variable Vector Shifts:** Auto-vectorizes variable-shift loops (`vpsllvd`/`vpsrlvd`/`vpsravd`) used by chunk `PalettedContainer` / `SimpleBitStorage` bit packing.

@@ -314,3 +314,42 @@ Built and benchmarked end-to-end from identical commit (`stratum-21 @ 2a54f43a5`
 | **8T `DirectByteBuffer` Churn** | 161.8 K/s | 524.5 K/s | **529.4 K/s** | 498.5 K/s | **3.27×** |
 
 > **Empirical LTO + PGO Takeaway:** Both `--lto` and `--lto --pgo` deliver genuine, monotonic PaperMC 1.21.4 MSPT gains on top of Stratum's JVM patches (`7.79 → 7.56 → 7.43 → 7.18 ms` on G1GC; `9.09 → 8.97 → 8.34 → 8.29 ms` on GenZGC, with final-10s steady-state GenZGC MSPT dropping **-24.7%** vs Temurin and chunk save time dropping **-28.9%**) while shrinking `libjvm.so` by **12–15%**.
+
+---
+
+## 11. Tier C1: JEP 475 Late Barrier Expansion for G1 (`JDK-8334060`, Issue `#10`)
+
+Backported from OpenJDK 24u (`JDK-8330153`, `8330685`, `8331418`, `8332527` shared C2 late-barrier infrastructure + `JDK-8334060`, `8330262`, `8341525`, `8339303`, `8343067` G1 late barrier expansion for `x86_64` via `g1_x86_64.ad`). Defers G1 SATB pre-barrier and card-table post-barrier expansion in C2 until after register allocation (`Barrier Expand` / code emission), shrinking C2 Ideal IR graphs and improving both JIT compilation speed and pointer-heavy steady-state codegen.
+
+### 11.1 Cross-Platform `Jep475G1BarrierTest` (`-XX:+UseG1GC -XX:+CITime`, 56-Class Pointer-Heavy Workload)
+
+Verified across **CompressedOops ON**, **CompressedOops OFF (`-XX:-UseCompressedOops`)**, and strict **`-XX:+VerifyBeforeGC -XX:+VerifyAfterGC`** on both Linux x64 and Windows x64 (100% PASS, zero GC verification failures):
+
+| Environment | Variant | 56-Class Warmup (`→ C2`) | JIT Delta | C2 Compile Speed | C2 Compile Time (`IdealLoop` / `Matcher` / `Regalloc`) | Ref-Store Throughput |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **GCP Zen 4** (`c3d-standard-8`, AVX-512) | Temurin `21.0.13.1` | 60.6 ms | 44 ms | 33,072 bytes/s | 0.240 s (`0.047` / `0.021` / `0.050` s) | 761.4 M stores/s |
+| **GCP Zen 4** (`c3d-standard-8`, AVX-512) | Stratum `v0.2.0` (pre-JEP 475) | 61.6 ms | 43 ms | 36,182 bytes/s | 0.226 s (`0.040` / `0.017` / `0.052` s) | 759.2 M stores/s |
+| **GCP Zen 4** (`c3d-standard-8`, AVX-512) | **Stratum Tier C1 (JEP 475)** | **45.9 ms (-25.5%)** | **18 ms (-58.1%)** | **48,623 bytes/s (+34.4%)** | **0.156 s (`0.024` / `0.010` / `0.041` s, -31.0%)** | **938.2 M stores/s (+23.6%)** |
+| **Windows 11 x64** (Ryzen 7 5700X) | Temurin `21.0.12` | 57.7 ms | 55 ms | 32,761 bytes/s | 0.223 s (`0.041` / `0.025` / —) | 872.2 M stores/s |
+| **Windows 11 x64** (Ryzen 7 5700X) | **Stratum Tier C1 (JEP 475)** | **36.9 ms (-36.0%)** | **24 ms (-56.4%)** | **43,229 bytes/s (+31.9%)** | **0.179 s (`0.022` / `0.016` / —, -19.7%)** | **1,276.4 M stores/s (+46.3%)** |
+| **Ubuntu 24.04 x64** (Ryzen 7 5700X) | Ubuntu OpenJDK `21.0.13` | — | 54 ms | 31,781 bytes/s | OSR `0.134` s | — |
+| **Ubuntu 24.04 x64** (Ryzen 7 5700X) | **Stratum Tier C1 (JEP 475)** | — | **30 ms (-44.4%)** | **42,322 bytes/s (+33.2%)** | OSR **`0.081` s (-39.6%)** | **1,242.0 M stores/s** |
+
+### 11.2 Isolated GCP Zen 4 (`c3d-standard-8`): Real PaperMC 1.21.4 Heavy 1,024-Chunk Server (`8G` G1GC, `-XX:+CITime`)
+
+Clean A/B comparison on the same ephemeral **`c3d-standard-8`** instance (AMD EPYC 9B14 Genoa Zen 4, 8 vCPU, 31 GiB RAM, `randomTickSpeed=60`, 320 entities), comparing **Eclipse Temurin `21.0.13.1`**, released **Stratum VM `v0.2.0`**, and **Stratum VM Tier C1 (JEP 475, `stratum-21 @ a3acc0814`)** — all standard non-LTO/non-PGO builds:
+
+| Metric | Temurin `21.0.13.1` G1GC | Stratum `v0.2.0` G1GC | **Stratum Tier C1 (JEP 475) G1GC** | Delta vs `v0.2.0` | Delta vs Temurin |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Server Boot (`Done (...)` / Process)** | 7.80 s / 8.45 s | 7.40 s / 8.43 s | **7.11 s / 8.13 s** | **-4.0% / -3.6%** | **-8.8% / -3.8%** |
+| **5s Avg MSPT (30s Heavy Load)** | 7.30 ms | 7.29 ms | **6.86 ms** | **-5.9%** | **-6.0%** |
+| **Final 10s Avg / Min / Max MSPT** | 6.0 / 5.2 / 10.3 ms | 6.1 / 5.4 / 10.2 ms | **6.0 / 5.1 / 7.2 ms** | **Max -29.4%** | **Max -30.1%** |
+| **G1GC Pauses (Count / Avg / Max / Sum)** | 25 / 22.30 / 184.52 / 557.6 ms | 21 / 9.39 / 40.25 / 197.1 ms | **21 / 9.15 / 39.43 / 192.1 ms** | **-2.5% sum** | **-65.5% sum, -78.6% max** |
+| **PaperMC C2 Compile Speed (Tier 4)** | 61,455 bytes/s *(2.17M B)* | 54,934 bytes/s *(2.42M B)* | **61,953 bytes/s *(2.56M B)*** | **+12.8%** | **+0.8%** *(+19.3% more bytecode!)* |
+| **PaperMC C2 Total Compile Time** | 35.504 s | 43.965 s | **41.293 s** | **-6.1%** | *(compiled +5.9% more B than v0.2.0)* |
+| — C2 `Escape Analysis` / `GVN 1` | 0.679 s / 1.572 s | 1.406 s / 1.692 s | **1.177 s / 1.447 s** | **-16.3% / -14.5%** | — / **-8.0%** |
+| — C2 `Matcher` / `Scheduler` | 2.152 s / 2.142 s | 2.585 s / 2.528 s | **2.409 s / 2.252 s** | **-6.8% / -10.9%** | — |
+| — C2 `Regalloc` (`IFG phys` / `Liveness`) | 12.206 s (`2.61` / `3.27` s) | 16.180 s (`3.58` / `4.24` s) | **14.377 s (`3.03` / `3.51` s)** | **-11.1% (`-15.4%` / `-17.2%`)** | — |
+| — C2 `Barrier Expand` | 0.000 s *(expanded early)* | 0.000 s *(expanded early)* | **0.125 s** *(4,775 C2 compiles)* | — | — |
+
+> **Why JEP 475 Matters Specifically for Stratum VM:** Stratum's aggressive C2 profile (`InlineSmallCode=4000`, `MaxInlineLevel=20`, `FreqInlineSize=450`, `TypeProfileWidth=4`, `ReduceAllocationMerges`, `PostLoopEscapeAnalysis`) builds larger, richer C2 graphs to unlock deeper inlining and scalar replacement. Before JEP 475 (`v0.2.0`), early G1 barrier expansion inflated those graphs across Escape Analysis, GVN, Scheduler, and Register Allocation (`54,934 bytes/s`). With JEP 475, PaperMC 1.21.4 C2 speed climbs **+12.8% to `61,953 bytes/s`** — surpassing stock Temurin 21 while compiling **+19.3% more bytecode** — cutting early warmup MSPT contention in half (`10s_avg` `30.7 → 14.1 ms`), shaving **-0.30 s** off server boot, and bringing steady-state heavy-server MSPT down **-5.9%** (`7.29 → 6.86 ms`) with max MSPT spikes down **-29.4%** (`10.2 → 7.2 ms`). `HighLoadStressBench` (8T, G1 & GenZGC) also verified zero regressions across all 7 workloads (`MC Tick Sim` G1 `294.4 → 298.8 Mops/s`, GenZGC `275.5 → 281.2 Mops/s`).

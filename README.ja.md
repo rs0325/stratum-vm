@@ -25,6 +25,8 @@
 | **16 スレッド MC Tick 模擬**（4-Way 多態＋`ReduceAllocationMerges`＋`atan2`＋AVX2 可変シフト） | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× 高速化・ヒープ割当 -62.5%** |
 | **16 スレッド `DirectByteBuffer` オフヒープ確保**（`@Contended`＋遅延 `calloc`） | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54×〜4.42× 高速化** |
 | **CPU 飽和負荷下 144Hz / 240Hz `parkNanos` ジッタ**（Windows 11） | 平均 +8.25 / +11.19 ms | **平均 +0.18 / +0.33 ms** | **フレーム遅延 34×〜46× 低減** |
+| **GCP 隔離 Zen 4 Paper 1.21.4 8G G1（JEP 475 遅延バリア）** | 7.30 mspt / 最大 GC 184.5 ms | **6.86 mspt / 最大 GC 39.4 ms** | **MSPT -6.0%（最大 -29.4%）・C2 速度 +12.8%** |
+| **JEP 475 G1 遅延バリア C2 ウォームアップ＆参照書込性能** | 60.6 ms / 761〜872 M/s | **36.9〜45.9 ms / 938〜1,276 M/s** | **起動 -26〜36%・C2 +32〜34%・書込 +24〜46%** |
 | **GCP 隔離 Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1（`--lto --pgo`）** | 7.79 mspt / 最大 GC 200.8 ms | **7.18 mspt / 最大 GC 45.9 ms** | **MSPT -7.8%・GC累計 -65.1%（50 ms 未満！）** |
 | **GCP 隔離 Zen 4 Paper 1.21.4 8G GenZGC（`--lto --pgo`）** | 9.09 mspt / チャンク保存 1.52 s | **8.29 mspt（最大 11 µs）/ 1.08 s** | **MSPT -8.8%（直近10s -24.7%）・保存 -28.9%** |
 | **GCP 隔離 Zen 4 8T チャンク圧縮 / AES-CFB8 復号** | 48.0 / 323.1 MB/s | **326.0 / 2,451.7 MB/s** | **チャンク 6.79× / AES 復号 7.59×** |
@@ -83,6 +85,7 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 ## 主な最適化内容
 
 ### 1. C2 JIT コンパイラ
+- **JEP 475: G1 向け遅延バリア展開（OpenJDK 24u バックポート）:** 共有 C2 遅延バリア基盤（`JDK-8330153`, `8330685`, `8331418`, `8332527`）と本体（`JDK-8334060`, `8330262`, `8341525`, `8339303`, `8343067`＋x86_64 `g1_x86_64.ad`）を移植。G1 の SATB 事前バリアおよびカードテーブル事後バリアの展開をレジスタ割付後まで遅延させることで、PaperMC 1.21.4 の C2 コンパイル速度 **+12.8%**（Regalloc `-11.1%`、EA `-16.3%`）、56 クラスウォームアップ **-26〜36%**、参照ストア性能 **+24〜46%**、実サーバー MSPT **-5.9%**（最大スパイク **-29.4%**）を達成。
 - **`ReduceAllocationMerges`（既定 ON）＆`PostLoopEscapeAnalysis`（既定 ON）:** OpenJDK 23u（`JDK-8287061`, `JDK-8316991`＋修正 18 件）のバックポートに加え、`optimize_loops()`・`PhaseCCP` 後に条件付き有界第 2 回 EA パスを実行（`StratumProfile` 下で `EliminateAllocationArraySizeLimit=128`）。`Phi` 合流オブジェクトおよびループ展開・Unswitch・CCP 後に確定する配列確保を `0.00 B/op` へスカラー置換（最大 **38.7× 高速化**）。
 - **3〜4 Way 多態インライン化＋`ciMethod*` 重複排除:** `TypeProfileWidth` のデフォルトを `2` → `4` へ引き上げ、同一 `ciMethod*` を継承する複数 `Klass*` を統合（`Block` / `BlockState` / `Entity` 階層でのメガモーフィック化を回避）。
 - **SuperWord AVX2 可変ベクタシフト:** チャンクの `PalettedContainer` / `SimpleBitStorage` ビットアンパック等で使われる可変シフトループ（`vpsllvd`/`vpsrlvd`/`vpsravd`）を自動ベクトル化。
