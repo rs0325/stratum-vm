@@ -318,6 +318,8 @@ jobs:
           "${JAVAC}" "${SMOKE_DIR}/StratumSmoke.java"
           "${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:StratumProfile=server -cp "${SMOKE_DIR}" StratumSmoke
           "${JAVA}" -Xms256m -Xmx512m -XX:+UseZGC -XX:StratumProfile=server -cp "${SMOKE_DIR}" StratumSmoke
+          "${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders -XX:StratumProfile=server -cp "${SMOKE_DIR}" StratumSmoke
+          "${JAVA}" -Xms256m -Xmx512m -XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:+UseCompactObjectHeaders -XX:StratumProfile=server -Xlog:stratum -cp "${SMOKE_DIR}" StratumSmoke
 
       # ------------------------------------------------------------------------
       # Package release archive + SHA256
