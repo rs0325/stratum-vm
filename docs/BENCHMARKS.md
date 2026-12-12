@@ -353,3 +353,57 @@ Clean A/B comparison on the same ephemeral **`c3d-standard-8`** instance (AMD EP
 | — C2 `Barrier Expand` | 0.000 s *(expanded early)* | 0.000 s *(expanded early)* | **0.125 s** *(4,775 C2 compiles)* | — | — |
 
 > **Why JEP 475 Matters Specifically for Stratum VM:** Stratum's aggressive C2 profile (`InlineSmallCode=4000`, `MaxInlineLevel=20`, `FreqInlineSize=450`, `TypeProfileWidth=4`, `ReduceAllocationMerges`, `PostLoopEscapeAnalysis`) builds larger, richer C2 graphs to unlock deeper inlining and scalar replacement. Before JEP 475 (`v0.2.0`), early G1 barrier expansion inflated those graphs across Escape Analysis, GVN, Scheduler, and Register Allocation (`54,934 bytes/s`). With JEP 475, PaperMC 1.21.4 C2 speed climbs **+12.8% to `61,953 bytes/s`** — surpassing stock Temurin 21 while compiling **+19.3% more bytecode** — cutting early warmup MSPT contention in half (`10s_avg` `30.7 → 14.1 ms`), shaving **-0.30 s** off server boot, and bringing steady-state heavy-server MSPT down **-5.9%** (`7.29 → 6.86 ms`) with max MSPT spikes down **-29.4%** (`10.2 → 7.2 ms`). `HighLoadStressBench` (8T, G1 & GenZGC) also verified zero regressions across all 7 workloads (`MC Tick Sim` G1 `294.4 → 298.8 Mops/s`, GenZGC `275.5 → 281.2 Mops/s`).
+
+---
+
+## 12. Tier C2 & C3: JEP 450 (Compact Object Headers) & JEP 404 (Generational Shenandoah) — Issues `#11` & `#12`
+
+Backported from OpenJDK 24u into Stratum VM (`stratum-21 @ d3e3400d8`, verified across both **Linux x64** and **Windows 11 x64** with strict GC verifiers, JFR, CDS, and all execution tiers):
+- **JEP 450 (`JDK-8305895`, Issue `#11`)**: `-XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders` (64-bit object headers with 22-bit `narrowKlass` in `markWord`, `JDK-8315884` `UseObjectMonitorTable`, `JDK-8338526` non-class abstract/interface Klasses, `FullGCForwarding`, `JDK-8342826` fast `ObjLayout`, `JDK-8340453` C2 `LoadNKlass`, `JDK-8341553` clean CDS handling).
+- **JEP 404 (`JDK-8337511`, Issue `#12`)**: `-XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational` plus all 9 JDK 24u follow-up fixes (`JDK-8345293` GenShen + Compact Object Headers, `JDK-8349002` shutdown deadlock fix, `JDK-8343607` C2 `Continuation::enter` fix, `JDK-8346737` generational memory pool max capacity fix, and JFR `jdk.ShenandoahEvacuationInformation`).
+
+### 12.1 2,000,000 Minecraft-Style Small-Object Live Heap Footprint (Default 128-bit vs JEP 450 64-bit Headers)
+
+Measured via `Jep450CompactHeadersTest footprint` (400k each of `BlockPos(int,int,int)`, `Vec3(double,double,double)`, `StateNode(int,Object,Object)`, `byte[4]`, `int[2]`, `-Xms512m -Xmx512m`) on **Isolated GCP Zen 4 (`c3d-standard-8`)** and **Windows 11 x64**:
+
+| Environment & Collector | Default 128-bit Headers (Runtime Live / GC Live) | **JEP 450 64-bit Headers (`+UseCompactObjectHeaders`)** | Live Heap Savings |
+| :--- | ---: | ---: | ---: |
+| **GCP Zen 4 — G1GC** (vs Temurin `66.63 MB / 63M`) | 66.64 MB (`63M`) | **59.45 MB (`56M`)** | **-10.79% (-11.11% GC)** |
+| **GCP Zen 4 — SerialGC** (contiguous compacted) | 66.17 MB (`60M`) | **59.29 MB (`53M`)** | **-10.39% (-11.67% GC)** |
+| **GCP Zen 4 — Generational Shenandoah** | 63.42 MB (`60M`) | **56.86 MB (`54M`)** | **-10.34% (-14.7% vs Temurin G1)** |
+| **Windows 11 x64 — G1GC** | 66.13 MB | **59.65 MB** | **-9.81%** |
+| **Windows 11 x64 — Generational Shenandoah** | 63.56 MB | **57.06 MB** | **-10.22%** |
+
+### 12.2 Isolated GCP Zen 4 (`c3d-standard-8`): Real PaperMC 1.21.4 Heavy 1,024-Chunk Server (`8G` & `4G` Heaps)
+
+Benchmarked on the same ephemeral **`c3d-standard-8`** instance (AMD EPYC 9B14 Genoa Zen 4, 8 vCPUs, 31 GiB RAM, Ubuntu 24.04 Linux 7.0.0-gcp, `randomTickSpeed=60`, 320 AI mobs), standard non-LTO/non-PGO builds:
+
+| Heap | Configuration | Boot (`Done`) | 5s Avg MSPT | Final 10s Avg/Min/Max MSPT | STW GC Pauses | Avg / p95 / Max STW Pause | Total STW GC | Post-GC Heap (Med / Final) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **8 GB** | Temurin `21.0.13.1` G1GC | 8.28 s (7.63 s) | 7.08 ms | 6.0 / 5.1 / 8.9 ms | 25 | 22.70 / 25.79 / 195.85 ms | 567.39 ms | 179M / 1024M |
+| **8 GB** | Stratum G1GC (`StratumProfile=server`) | 8.30 s (**7.27 s**) | 6.94 ms | 5.7 / 5.0 / **6.9 ms** | 19 | 9.45 / 31.42 / 34.15 ms | 179.59 ms | 176M / 448M |
+| **8 GB** | **Stratum G1GC + JEP 450 (`+UseCompactObjectHeaders`)** | 8.35 s (7.28 s) | 7.23 ms | 5.8 / 5.0 / 7.0 ms | **15 (-21.1%)** | 13.31 / 42.20 / 62.59 ms | 199.63 ms | **100M / 441M (0 Mixed)** |
+| **8 GB** | Stratum GenZGC (`StratumProfile=server`) | 11.61 s (7.52 s) | 7.69 ms | 6.4 / 5.6 / 18.1 ms | *(sub-ms)* | *(concurrent)* | *(sub-ms)* | 672M / 664M |
+| **8 GB** | **Stratum GenZGC + JEP 450 (`+UseCompactObjectHeaders`)** | 11.63 s (7.53 s) | 7.59 ms | **5.9 / 5.1 / 13.8 ms** | *(sub-ms)* | *(concurrent)* | *(sub-ms)* | **644M / 542M (-18.4%)** |
+| **8 GB** | **Stratum GenShenandoah (`JEP 404`)** | 8.98 s (7.91 s) | **6.79 ms** | **5.3 / 4.5 / 7.1 ms** | 32 | **0.097 / 0.205 / 0.794 ms** | **3.10 ms (-99.5%)** | 530M / 431M |
+| **8 GB** | **Stratum GenShenandoah + JEP 450 (`+COH`)** | 8.72 s (7.62 s) | 7.63 ms | 6.2 / 5.0 / 39.4 ms | 32 | **0.076 / 0.201 / 0.321 ms** | **2.42 ms (-99.6%)** | **457M / 386M (-13.8%)** |
+| **4 GB** | Temurin `21.0.13.1` G1GC | 8.29 s (7.63 s) | 7.05 ms | 5.9 / 5.2 / 10.0 ms | 29 | 17.62 / 39.69 / 141.69 ms | 511.08 ms | 292M / 863M |
+| **4 GB** | Stratum G1GC (`StratumProfile=server`) | **8.19 s (7.48 s)** | 7.18 ms | **5.8 / 5.0 / 7.6 ms** | 25 | 10.13 / 26.73 / 74.27 ms | 253.13 ms | 187M / 835M |
+| **4 GB** | **Stratum G1GC + JEP 450 (`+COH`)** | 8.22 s (7.49 s) | **6.96 ms** | 5.9 / 5.1 / 8.9 ms | **20 (-20.0%)** | 14.55 / 53.91 / 93.97 ms | 291.06 ms | 256M / 963M |
+| **4 GB** | **Stratum GenShenandoah (`JEP 404`)** | 8.54 s (7.82 s) | 7.30 ms | 5.9 / 5.0 / 14.2 ms | 43 | **0.134 / 0.217 / 1.794 ms** | **5.77 ms (-98.9%)** | 463M / 425M |
+| **4 GB** | **Stratum GenShenandoah + JEP 450 (`+COH`)** | 8.57 s (7.82 s) | 7.71 ms | 6.0 / 5.2 / **7.1 ms** | 43 | **0.100 / 0.216 / 0.832 ms** | **4.29 ms (-99.2%)** | **383M / 369M (-17.3%)** |
+
+### 12.3 Isolated GCP Zen 4: 8-Thread High-Load Stress Highlights (`HighLoadStressBench --threads=8`, 4 GB)
+
+| Workload | Temurin G1 | Stratum G1 | Stratum G1+COH | Stratum GenZGC | Stratum GenZGC+COH | **Stratum GenShen** | **Stratum GenShen+COH** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **8T Anvil 32 KB Round-Trip** | 48.0 MB/s | **330.7 MB/s (6.89×)** | 326.6 MB/s | 325.1 MB/s | 327.7 MB/s | 323.6 MB/s | 324.6 MB/s |
+| **8T Netty `AES/CFB8` Decrypt** | 330.6 MB/s | 2,446.7 MB/s | **2,448.5 MB/s (7.41×)** | 2,365.9 MB/s | 2,385.5 MB/s | 2,427.5 MB/s | 2,242.8 MB/s |
+| **8T NBT `writeUTF+readUTF`** | 29.51 M/s | 45.79 M/s | 33.99 M/s | 35.75 M/s | 35.93 M/s | 42.62 M/s | **48.00 M/s (+62.7%)** |
+| **8T MC Tick Sim (Poly+RAM+atan2)** | 189.00 Mops/s | **296.04 Mops/s (+56.6%)** | 293.06 Mops/s | 274.33 Mops/s | 274.65 Mops/s | **283.99 Mops/s** | 280.55 Mops/s *(103ms GC)* |
+| **8T `RecursiveLock(d=8)` + `idHash`** | 17.15 Mops/s | 25.05 Mops/s | **37.39 Mops/s (+49.3%)** | 22.74 Mops/s | **34.21 Mops/s (+50.4%)** | 23.64 Mops/s | **35.39 Mops/s (+49.7%)** |
+| **8T `DirectByteBuffer` Churn** | 198.1 K/s | 517.5 K/s | 482.0 K/s | **519.7 K/s** | 518.9 K/s | 465.4 K/s | 437.2 K/s |
+
+> **Empirical Tier C2 + C3 Takeaways:**
+> - **Generational Shenandoah (`JEP 404`)** achieved the **lowest MSPT across all tested collectors** on real 8 GB PaperMC 1.21.4 (**`6.79 ms`** 5s avg, **`5.3 / 4.5 / 7.1 ms`** final 10s — **-11.7% faster steady-state MSPT than Temurin G1** and **-17.2% faster than GenZGC**), while holding STW pauses to **`0.097 ms` avg / `0.794 ms` max (`-99.5%` total GC pause vs Temurin G1)** and booting **2.63 s faster than GenZGC**.
+> - **Compact Object Headers (`JEP 450`)** delivers **-10% to -18% live heap savings** across G1, Serial, GenZGC, and GenShen, cuts PaperMC G1 GC cycles by **-20% to -21%**, slashes GenShen max STW pauses by **-54% to -60%** (`0.321 ms` max at 8G, `0.832 ms` at 4G), improves GenZGC steady-state MSPT by **-7.8%** (`-23.8%` max spike), and accelerates `RecursiveLock + identityHashCode` by **+49–50%** across every collector via `UseObjectMonitorTable`. *(Note: because `JDK-8341553` disables the default non-COH CDS archive when `-XX:+UseCompactObjectHeaders` is active, cold early-warmup MSPT can be slightly higher unless a custom COH CDS archive is dumped via `-Xshare:dump -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders`.)*

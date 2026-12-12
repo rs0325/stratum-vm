@@ -25,6 +25,8 @@
 | **16 スレッド MC Tick 模擬**（4-Way 多態＋`ReduceAllocationMerges`＋`atan2`＋AVX2 可変シフト） | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× 高速化・ヒープ割当 -62.5%** |
 | **16 スレッド `DirectByteBuffer` オフヒープ確保**（`@Contended`＋遅延 `calloc`） | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54×〜4.42× 高速化** |
 | **CPU 飽和負荷下 144Hz / 240Hz `parkNanos` ジッタ**（Windows 11） | 平均 +8.25 / +11.19 ms | **平均 +0.18 / +0.33 ms** | **フレーム遅延 34×〜46× 低減** |
+| **GCP 隔離 Zen 4 Paper 1.21.4 8G GenShenandoah（JEP 404）** | 7.08 mspt / 最大 GC 195.9 ms | **6.79 mspt（10s 5.3 ms）/ 最大 0.79 ms** | **最速 MSPT（10s -11.7%）・GC 累計 -99.5%** |
+| **JEP 450 Compact Object Headers（`+UseCompactObjectHeaders`）** | 66.6 MB（200万個）/ G1 19〜25回 | **56.9〜59.5 MB / G1 15〜20回 / GenShen 最大 0.32 ms** | **ヒープ -10〜18%・GC回数 -21%・ロック idHash +50%** |
 | **GCP 隔離 Zen 4 Paper 1.21.4 8G G1（JEP 475 遅延バリア）** | 7.30 mspt / 最大 GC 184.5 ms | **6.86 mspt / 最大 GC 39.4 ms** | **MSPT -6.0%（最大 -29.4%）・C2 速度 +12.8%** |
 | **JEP 475 G1 遅延バリア C2 ウォームアップ＆参照書込性能** | 60.6 ms / 761〜872 M/s | **36.9〜45.9 ms / 938〜1,276 M/s** | **起動 -26〜36%・C2 +32〜34%・書込 +24〜46%** |
 | **GCP 隔離 Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1（`--lto --pgo`）** | 7.79 mspt / 最大 GC 200.8 ms | **7.18 mspt / 最大 GC 45.9 ms** | **MSPT -7.8%・GC累計 -65.1%（50 ms 未満！）** |
@@ -67,6 +69,15 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
   ```bash
   java -Xms12G -Xmx12G -XX:+UseZGC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
   ```
+- **Generational Shenandoah（4〜12 GB ヒープ、JEP 404 サブミリ秒停止＆PaperMC 最速 MSPT）:**
+  ```bash
+  java -Xms8G -Xmx8G -XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
+  ```
+- **オプション: Compact Object Headers（JEP 450、実ヒープ 10〜18% 削減 — G1 / GenZGC / GenShenandoah いずれにも併用可）:**
+  ```bash
+  # 上記コマンドに追加:
+  -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders
+  ```
 *(ヒント: 定常運転時のページフォルト回避よりもコールド起動時間を最優先したい場合は `-XX:-AlwaysPreTouch` を追加してください。)*
 
 ### Minecraft クライアント（Vanilla / Fabric / NeoForge / Modpack）
@@ -92,7 +103,9 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **x86_64 メガモーフィック Itable 探索の 2× アンロール:** `macroAssembler_x86.cpp` の `L_scan_holder` ループを 2× アンロール（スロット 1 アクセス前の NULL 番兵チェックと `vtableStubs` サイズ予算を厳守）。
 - **AMD Zen 4/5 AVX-512 閾値 0＆AVX2 `OptimizeFill` 既定有効化:** EVEX 対応 AMD CPU で `avx3_threshold() = 0` を設定し、さらに AVX2 以上（`UseAVX >= 2 && UseUnalignedLoadStores`）で `-XX:+OptimizeFill` を既定有効化。チャンク光量・パレット初期化等の `Arrays.fill` を **3.4×〜6.9× 高速化**。
 
-### 2. ガベージコレクション＆ロック
+### 2. ガベージコレクション・オブジェクトヘッダ＆ロック
+- **JEP 450: Compact Object Headers（OpenJDK 24u バックポート、実験的オプトイン `-XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders`）:** 前提チェーンおよび最適化修正一式（`JDK-8305895`, `8315884` `UseObjectMonitorTable`, `8338526` 抽象/IF 非クラス Metaspace 化, `FullGCForwarding`, `8342826` 高速 `ObjLayout`, `8340453` C2 `LoadNKlass`, `8341553`）を移植。全 5 GC でオブジェクトヘッダを 128 bit → 64 bit 化し、実ヒープ **-10〜18%**、PaperMC G1 回数 **-20〜21%**、GenShen 最大停止 **`0.32 ms`**、ロック中 `identityHashCode` **+49〜50%** を達成。
+- **JEP 404: Generational Shenandoah（OpenJDK 24u バックポート、実験的オプトイン `-XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational`）:** `JDK-8337511`＋JDK 24u 安定化修正全 9 件（`8345293` COH 併用修正, `8349002` シャットダウンデッドロック修正, `8343607` C2 `Continuation::enter` 修正, `8346737` メモリプール上限修正, JFR `ShenandoahEvacuationInformation`）を統合。8G PaperMC 1.21.4 で **全 GC 中最速の MSPT（平均 `6.79 ms` / 10s `5.3 ms`）** と **サブミリ秒 STW 停止（平均 `0.097 ms` / 最大 `0.794 ms`・GC 累計 `-99.5%`）** を両立。
 - **JEP 423: G1 Region Pinning（OpenJDK 23u バックポート）:** `JDK-8318706`、スレッド別キャッシュ `JDK-8322484`（`G1RegionPinCache`）、`JDK-8323610` / `8329528` / `8325857` を移植。LWJGL / OpenGL / Netty / 大型 `Deflater` の JNI クリティカル配列（`GetPrimitiveArrayCritical`）でヒープ全体を止める `GCLocker` ストールと OOM を撤廃。
 - **G1 Mutator Refinement 緩和（`StratumProfile` 有効時）:** ゲーム Tick / レンダースレッドが同期カード Refinement に乗っ取られるのを防ぐため、mutator 閾値を 4× 緊急上限へ緩和しつつ並行 Refinement スレッドを即座に起床。
 - **Recursive Lightweight Locking（`-XX:LockingMode=2`、既定 ON）＆`TrySpin` SMT バックオフ:** OpenJDK 23u（`JDK-8319797`, `8319799`, `8315880`, `8329757`, `8323724`）のバックポートに加え、`ObjectMonitor::TrySpin` の `SpinPause()` を 4 反復ごとに実行して SMT 兄弟スレッドのパイプライン飢餓を解消（競合 4-lock スループット **+51.6%**、ロック中 `identityHashCode` **3.04× 高速化**）。
@@ -125,6 +138,9 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | `-Xlog:stratum` | *(off)* | *(新規タグ)* | 全 OS | 起動時に有効な Stratum プロファイル情報を出力 |
 | `-XX:+ReduceAllocationMerges` | `true` | *(JDK 22+)* | 全 OS (C2) | `Phi` 合流オブジェクト（`BlockPos`/`Vec3`/`Optional`）のスカラー置換 |
 | `-XX:+PostLoopEscapeAnalysis` | `true` | *(新規)* | 全 OS (C2) | `optimize_loops()`・`PhaseCCP` 後に条件付き有界第 2 回 EA パスを実行 |
+| `-XX:+UseCompactObjectHeaders` | `false` *（experimental）* | *（JDK 24 JEP 450）* | 全 OS (64-bit) | オブジェクトヘッダを 128 bit → 64 bit 化（実ヒープ -10〜18%） |
+| `-XX:+UseObjectMonitorTable` | `false` *（COH 時は自動 ON）* | *（JDK 24）* | 全 OS | 並行 `oop -> ObjectMonitor*` マッピングテーブル（`JDK-8315884`） |
+| `-XX:ShenandoahGCMode=generational` | `satb` *（experimental）* | *（JDK 24 JEP 404）* | 全 OS | `-XX:+UseShenandoahGC` 時に Generational Shenandoah を有効化 |
 | `-XX:LockingMode` | `2` (`LM_LIGHTWEIGHT`) | `1` (`LM_LEGACY`) | 全 OS | 再帰対応軽量ロックを既定有効化（product フラグ化） |
 | `-XX:TypeProfileWidth` | `4` | `2` | 全 OS | 呼出地点あたりの記録型数（3〜4 way 多態インライン化と連動） |
 | `-XX:+UseSystemMemoryBarrier` | `true` | `false` | Linux / Win | OS 支援の非対称セーフポイントバリアを有効化 |

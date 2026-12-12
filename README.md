@@ -25,6 +25,8 @@ Measured on **AMD Ryzen 7 5700X (8C/16T)** across **Windows 11 x64** (vs Eclipse
 | **16T MC Tick Sim** (4-Way Poly + `ReduceAllocationMerges` + `atan2` + AVX2 VarShift) | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× faster, -62.5% alloc** |
 | **16T `DirectByteBuffer` Off-Heap Churn** (`@Contended` + lazy `calloc`) | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54× – 4.42× faster** |
 | **144 Hz / 240 Hz `parkNanos` Under CPU Load** (Windows 11) | +8.25 / +11.19 ms avg | **+0.18 / +0.33 ms avg** | **34× – 46× lower frame jitter** |
+| **Isolated GCP Zen 4 Paper 1.21.4 8G GenShenandoah (JEP 404)** | 7.08 mspt / 195.9 ms max GC | **6.79 mspt (`5.3 ms` 10s) / 0.79 ms max** | **Fastest MSPT (-11.7% 10s), -99.5% GC time** |
+| **JEP 450 Compact Object Headers (`+UseCompactObjectHeaders`)** | 66.6 MB (2M objs) / 19–25 G1 GCs | **56.9–59.5 MB / 15–20 G1 GCs / `0.32 ms` GenShen max** | **-10–18% heap, -21% GCs, +50% locked idHash** |
 | **Isolated GCP Zen 4 Paper 1.21.4 8G G1 (JEP 475 Late Barriers)** | 7.30 mspt / 184.5 ms max GC | **6.86 mspt / 39.4 ms max GC** | **-6.0% MSPT (-29.4% tail), +12.8% C2 speed** |
 | **JEP 475 G1 Late-Barrier C2 Warmup & Ref-Store Throughput** | 60.6 ms / 761–872 M/s | **36.9–45.9 ms / 938–1,276 M/s** | **-26–36% warmup, +32–34% C2, +24–46% stores** |
 | **Isolated GCP Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1 (`--lto --pgo`)** | 7.79 mspt / 200.8 ms max GC | **7.18 mspt / 45.9 ms max GC** | **-7.8% MSPT, -65.1% GC sum (<50 ms!)** |
@@ -67,6 +69,15 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
   ```bash
   java -Xms12G -Xmx12G -XX:+UseZGC -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
   ```
+- **Generational Shenandoah (4–12 GB heap, JEP 404 sub-millisecond pauses + lowest PaperMC MSPT):**
+  ```bash
+  java -Xms8G -Xmx8G -XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:StratumProfile=server -Xlog:stratum -jar paper.jar --nogui
+  ```
+- **Optional Compact Object Headers (JEP 450, 10–18% lower live heap — combinable with G1, GenZGC, or GenShenandoah):**
+  ```bash
+  # Append to any launch command above:
+  -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders
+  ```
 *(Tip: If cold server startup speed matters more than steady-state page-fault elimination, add `-XX:-AlwaysPreTouch`.)*
 
 ### Minecraft Client (Vanilla / Fabric / NeoForge / Modpacks)
@@ -92,7 +103,9 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 - **x86_64 2× Unrolled Megamorphic Itable Scan:** Unrolls `L_scan_holder` in `macroAssembler_x86.cpp` with safe null-sentinel checks before touching slot 1.
 - **AMD Zen 4/5 AVX-512 Threshold & AVX2 `OptimizeFill`:** Sets `avx3_threshold() = 0` on AMD EVEX CPUs (matching Intel Sapphire Rapids+) and enables `-XX:+OptimizeFill` by default on AVX2+ CPUs (`UseAVX >= 2 && UseUnalignedLoadStores`), accelerating `Arrays.fill` chunk lighting/palette clears by **3.4×–6.9×**.
 
-### 2. Garbage Collection & Locking
+### 2. Garbage Collection, Object Headers & Locking
+- **JEP 450: Compact Object Headers (backported from JDK 24u, experimental opt-in `-XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders`):** Full prerequisite & follow-up stack (`JDK-8305895`, `8315884` `UseObjectMonitorTable`, `8338526` non-class abstract/interface Klasses, `FullGCForwarding`, `8342826` fast `ObjLayout`, `8340453` C2 `LoadNKlass`, `8341553`). Shrinks object headers from 128 bits to 64 bits across all 5 GCs, cutting live heap by **10–18%**, reducing G1 GC cycles by **20–21%**, slashing GenShen max pauses to **`0.32 ms`**, and boosting locked `identityHashCode` by **+49–50%**.
+- **JEP 404: Generational Shenandoah (backported from JDK 24u, experimental opt-in `-XX:+UnlockExperimentalVMOptions -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational`):** Includes `JDK-8337511` plus all 9 JDK 24u stability fixes (`8345293` GenShen + Compact Object Headers, `8349002` shutdown deadlock fix, `8343607` C2 `Continuation::enter` fix, `8346737` memory pool capacity fix, JFR `ShenandoahEvacuationInformation`). Delivers the **fastest 8G PaperMC 1.21.4 MSPT (`6.79 ms` avg / `5.3 ms` 10s)** with **`0.097 ms` avg / `0.794 ms` max STW pauses (-99.5% total GC pause)**.
 - **JEP 423: Region Pinning for G1 (backported from JDK 23u):** Includes `JDK-8318706`, `JDK-8322484` per-thread `G1RegionPinCache`, `JDK-8323610`, `JDK-8329528`, and `JDK-8325857`. Eliminates global `GCLocker` stalls and OOMs during JNI critical sections (LWJGL/OpenGL, Netty, large `Deflater` buffers).
 - **G1 Mutator Refinement Relief (`StratumProfile` active):** Raises synchronous mutator card-refinement threshold to a 4× emergency ceiling while eagerly waking concurrent refinement threads, keeping game tick/render threads free of refinement stalls.
 - **Recursive Lightweight Locking (`-XX:LockingMode=2`, default ON) & `TrySpin` SMT Backoff:** Backported from JDK 23u (`JDK-8319797`, `JDK-8319799`, `JDK-8315880`, `JDK-8329757`, `JDK-8323724`) plus `SpinPause()` every 4 iterations inside `ObjectMonitor::TrySpin` (+51.6% contended 4-lock throughput, 3.04× faster locked `System.identityHashCode`).
@@ -125,6 +138,9 @@ java -Xms4G -Xmx4G -XX:StratumProfile=server -Xlog:stratum -version
 | `-Xlog:stratum` | *(off)* | *(new tag)* | All | Logs active Stratum profile summary at startup. |
 | `-XX:+ReduceAllocationMerges` | `true` | *(JDK 22+)* | All (C2) | Scalar-replaces Phi-merged allocations (`BlockPos`/`Vec3`/`Optional`). |
 | `-XX:+PostLoopEscapeAnalysis` | `true` | *(new)* | All (C2) | Bounded conditional 2nd EA pass after `optimize_loops()` and `PhaseCCP`. |
+| `-XX:+UseCompactObjectHeaders` | `false` *(experimental)* | *(JDK 24 JEP 450)* | All (64-bit) | Shrinks object headers from 128-bit to 64-bit (-10–18% live heap). |
+| `-XX:+UseObjectMonitorTable` | `false` *(auto ON w/ COH)* | *(JDK 24)* | All | Concurrent `oop -> ObjectMonitor*` table (`JDK-8315884`). |
+| `-XX:ShenandoahGCMode=generational` | `satb` *(experimental)* | *(JDK 24 JEP 404)* | All | Enables Generational Shenandoah with `-XX:+UseShenandoahGC`. |
 | `-XX:LockingMode` | `2` (`LM_LIGHTWEIGHT`) | `1` (`LM_LEGACY`) | All | Enables Recursive Lightweight Locking by default (product flag). |
 | `-XX:TypeProfileWidth` | `4` | `2` | All | Receiver types profiled per call/cast site (3–4 way poly inlining). |
 | `-XX:+UseSystemMemoryBarrier` | `true` | `false` | Linux / Win | OS-assisted asymmetric safepoint barriers when supported. |
