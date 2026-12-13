@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -83,59 +83,55 @@ void ZPage::reset_seqnum() {
   Atomic::store(&_seqnum_other, ZGeneration::generation(_generation_id == ZGenerationId::young ? ZGenerationId::old : ZGenerationId::young)->seqnum());
 }
 
-void ZPage::remset_clear() {
-  _remembered_set.clear_all();
+void ZPage::remset_alloc() {
+  // Remsets should only be allocated/initialized once and only for old pages.
+  assert(!_remembered_set.is_initialized(), "Should not be initialized");
+  assert(is_old(), "Only old pages need a remset");
+
+  _remembered_set.initialize(size());
 }
 
-void ZPage::verify_remset_after_reset(ZPageAge prev_age, ZPageResetType type) {
-  // Young-to-old reset
-  if (prev_age != ZPageAge::old) {
-    verify_remset_cleared_previous();
-    verify_remset_cleared_current();
-    return;
-  }
-
-  // Old-to-old reset
-  switch (type) {
-  case ZPageResetType::Splitting:
-    // Page is on the way to be destroyed or reused, delay
-    // clearing until the page is reset for Allocation.
-    break;
-
-  case ZPageResetType::InPlaceRelocation:
-    // Relocation failed and page is being compacted in-place.
-    // The remset bits are flipped each young mark start, so
-    // the verification code below needs to use the right remset.
-    if (ZGeneration::old()->active_remset_is_current()) {
-      verify_remset_cleared_previous();
-    } else {
-      verify_remset_cleared_current();
-    }
-    break;
-
-  case ZPageResetType::FlipAging:
-    fatal("Should not have called this for old-to-old flipping");
-    break;
-
-  case ZPageResetType::Allocation:
-    verify_remset_cleared_previous();
-    verify_remset_cleared_current();
-    break;
-  };
+void ZPage::remset_delete() {
+  _remembered_set.delete_all();
 }
 
-void ZPage::reset_remembered_set() {
+void ZPage::reset_remembered_set(ZPageAge prev_age, ZPageResetType type) {
   if (is_young()) {
     // Remset not needed
+    assert(!_remembered_set.is_initialized(), "Young pages should not have a remset");
     return;
   }
 
-  // Clearing of remsets is done when freeing a page, so this code only
-  // needs to ensure the remset is initialized the first time a page
-  // becomes old.
-  if (!_remembered_set.is_initialized()) {
-    _remembered_set.initialize(size());
+  switch (type) {
+  case ZPageResetType::InPlaceRelocation:
+    if (prev_age == ZPageAge::old) {
+      // Relocation failed and page is being compacted in-place.
+      // Old-to-old in-place relocation retains the existing remset.
+      // The remset bits are flipped each young mark start, so
+      // the verification code below needs to use the right remset.
+      assert(_remembered_set.is_initialized(), "Old page should have a remset");
+      if (ZGeneration::old()->active_remset_is_current()) {
+        verify_remset_cleared_previous();
+      } else {
+        verify_remset_cleared_current();
+      }
+      return;
+    }
+    // Promotion to old through cloned page
+    remset_alloc();
+    return;
+
+  case ZPageResetType::FlipAging:
+    assert(prev_age != ZPageAge::old, "Should not have called this for old-to-old flipping");
+    remset_alloc();
+    return;
+
+  case ZPageResetType::Allocation:
+    remset_alloc();
+    return;
   }
+
+  ShouldNotReachHere();
 }
 
 void ZPage::reset(ZPageAge age, ZPageResetType type) {
@@ -154,8 +150,7 @@ void ZPage::reset(ZPageAge age, ZPageResetType type) {
     _top = to_zoffset_end(start());
   }
 
-  reset_remembered_set();
-  verify_remset_after_reset(prev_age, type);
+  reset_remembered_set(prev_age, type);
 
   if (type != ZPageResetType::InPlaceRelocation || (prev_age != ZPageAge::old && age == ZPageAge::old)) {
     // Promoted in-place relocations reset the live map,
@@ -170,9 +165,9 @@ void ZPage::finalize_reset_for_in_place_relocation() {
 }
 
 void ZPage::reset_type_and_size(ZPageType type) {
+  assert(!_remembered_set.is_initialized(), "Remset should not be initialized");
   _type = type;
   _livemap.resize(object_max_count());
-  _remembered_set.resize(size());
 }
 
 ZPage* ZPage::retype(ZPageType type) {
@@ -188,11 +183,9 @@ ZPage* ZPage::split(size_t split_of_size) {
 ZPage* ZPage::split_with_pmem(ZPageType type, const ZPhysicalMemory& pmem) {
   // Resize this page
   const ZVirtualMemory vmem = _virtual.split(pmem.size());
+  assert(vmem.end() == _virtual.start(), "Should be consecutive");
 
   reset_type_and_size(type_from_size(_virtual.size()));
-  reset(_age, ZPageResetType::Splitting);
-
-  assert(vmem.end() == _virtual.start(), "Should be consecutive");
 
   log_trace(gc, page)("Split page [" PTR_FORMAT ", " PTR_FORMAT ", " PTR_FORMAT "]",
       untype(vmem.start()),
@@ -267,12 +260,8 @@ void ZPage::verify_remset_cleared_previous() const {
   }
 }
 
-void ZPage::clear_remset_current() {
- _remembered_set.clear_current();
-}
-
 void ZPage::clear_remset_previous() {
- _remembered_set.clear_previous();
+  _remembered_set.clear_previous();
 }
 
 void ZPage::swap_remset_bitmaps() {

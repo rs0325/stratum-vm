@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -44,8 +44,6 @@ enum class ZPageResetType {
   // Page was not selected for relocation, all objects
   // stayed, but the page aged.
   FlipAging,
-  // The page was split and needs to be reset
-  Splitting,
 };
 
 class ZPage : public CHeapObj<mtGC> {
@@ -82,11 +80,9 @@ private:
   const ZGeneration* generation() const;
 
   void reset_seqnum();
-  void reset_remembered_set();
+  void reset_remembered_set(ZPageAge prev_age, ZPageResetType type);
 
   ZPage* split_with_pmem(ZPageType type, const ZPhysicalMemory& pmem);
-
-  void verify_remset_after_reset(ZPageAge prev_age, ZPageResetType type);
 
 public:
   ZPage(ZPageType type, const ZVirtualMemory& vmem, const ZPhysicalMemory& pmem);
@@ -172,7 +168,8 @@ public:
   void clear_remset_range_non_par_current(uintptr_t l_offset, size_t size);
   void swap_remset_bitmaps();
 
-  void remset_clear();
+  void remset_alloc();
+  void remset_delete();
 
   ZBitMap::ReverseIterator remset_reverse_iterator_previous();
   BitMap::Iterator remset_iterator_limited_current(uintptr_t l_offset, size_t size);
@@ -197,7 +194,6 @@ public:
   void verify_remset_cleared_current() const;
   void verify_remset_cleared_previous() const;
 
-  void clear_remset_current();
   void clear_remset_previous();
 
   void* remset_current();
