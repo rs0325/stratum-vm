@@ -192,6 +192,12 @@ private:
   size_t _max_rs_mem_sz;
   HeapRegion* _max_rs_mem_sz_region;
 
+  size_t _max_code_root_mem_sz;
+  HeapRegion* _max_code_root_mem_sz_region;
+
+  size_t _max_group_cardset_mem_sz;
+  G1CSetCandidateGroup* _max_cardset_mem_sz_group;
+
   size_t total_rs_unused_mem_sz() const     { return _all.rs_unused_mem_size(); }
   size_t total_rs_mem_sz() const            { return _all.rs_mem_size(); }
   size_t total_cards_occupied() const       { return _all.cards_occupied(); }
@@ -199,8 +205,8 @@ private:
   size_t max_rs_mem_sz() const              { return _max_rs_mem_sz; }
   HeapRegion* max_rs_mem_sz_region() const  { return _max_rs_mem_sz_region; }
 
-  size_t _max_code_root_mem_sz;
-  HeapRegion* _max_code_root_mem_sz_region;
+  size_t max_group_cardset_mem_sz() const                 { return _max_group_cardset_mem_sz; }
+  G1CSetCandidateGroup* max_cardset_mem_sz_group() const  { return _max_cardset_mem_sz_group; }
 
   size_t total_code_root_mem_sz() const     { return _all.code_root_mem_size(); }
   size_t total_code_root_elems() const      { return _all.code_root_elems(); }
@@ -212,30 +218,29 @@ public:
   HRRSStatsIter() : _young("Young"), _humongous("Humongous"),
     _free("Free"), _old("Old"), _all("All"),
     _max_rs_mem_sz(0), _max_rs_mem_sz_region(nullptr),
-    _max_code_root_mem_sz(0), _max_code_root_mem_sz_region(nullptr)
+    _max_code_root_mem_sz(0), _max_code_root_mem_sz_region(nullptr),
+    _max_group_cardset_mem_sz(0), _max_cardset_mem_sz_group(nullptr)
   {}
 
   bool do_heap_region(HeapRegion* r) {
     HeapRegionRemSet* hrrs = r->rem_set();
+    size_t rs_mem_sz = 0;
+    size_t rs_unused_mem_sz = 0;
+    size_t occupied_cards = 0;
 
-    size_t occupied_cards = hrrs->occupied();
-    // HeapRegionRemSet::mem_size() includes the
-    // size of the code roots
-    size_t rs_unused_mem_sz = hrrs->unused_mem_size();
-    size_t rs_mem_sz = hrrs->mem_size();
+    // Accumulate card set details for regions that are assigned to single region
+    // groups. HeapRegionRemSet::mem_size() includes the size of the code roots.
+    if (hrrs->is_added_to_cset_group() && hrrs->cset_group()->length() == 1) {
+      G1CardSet* card_set = hrrs->cset_group()->card_set();
 
-    if (r->is_young()) {
-      uint num_young = G1CollectedHeap::heap()->young_regions_count();
-      if (num_young > 0) {
-        occupied_cards /= num_young;
-        rs_unused_mem_sz /= num_young;
-        rs_mem_sz /= num_young;
+      rs_mem_sz = hrrs->mem_size() + card_set->mem_size();
+      rs_unused_mem_sz = card_set->unused_mem_size();
+      occupied_cards = hrrs->occupied();
+
+      if (rs_mem_sz > _max_rs_mem_sz) {
+        _max_rs_mem_sz = rs_mem_sz;
+        _max_rs_mem_sz_region = r;
       }
-    }
-
-    if (rs_mem_sz > _max_rs_mem_sz) {
-      _max_rs_mem_sz = rs_mem_sz;
-      _max_rs_mem_sz_region = r;
     }
 
     size_t code_root_mem_sz = hrrs->code_roots_mem_size();
@@ -265,6 +270,44 @@ public:
     return false;
   }
 
+  void accumulate_stats_for_group(G1CSetCandidateGroup* group, RegionTypeCounter* gen_counter) {
+    // If the group has only a single region, then stats were accumulated
+    // during region iteration. Skip these.
+    if (group->length() > 1) {
+      G1CardSet* card_set = group->card_set();
+
+      size_t rs_mem_sz = card_set->mem_size();
+      size_t rs_unused_mem_sz = card_set->unused_mem_size();
+      size_t occupied_cards = card_set->occupied();
+
+      if (rs_mem_sz > _max_group_cardset_mem_sz) {
+        _max_group_cardset_mem_sz = rs_mem_sz;
+        _max_cardset_mem_sz_group = group;
+      }
+
+      gen_counter->add(rs_unused_mem_sz, rs_mem_sz, occupied_cards, 0, 0, false);
+      _all.add(rs_unused_mem_sz, rs_mem_sz, occupied_cards, 0, 0, false);
+    }
+  }
+
+  void do_cset_groups() {
+    G1CollectedHeap* g1h = G1CollectedHeap::heap();
+
+    accumulate_stats_for_group(g1h->young_regions_cset_group(), &_young);
+
+    G1CollectionSetCandidates* candidates = g1h->policy()->candidates();
+    for (G1CSetCandidateGroup* group : candidates->from_marking_groups()) {
+      accumulate_stats_for_group(group, &_old);
+    }
+#ifdef ASSERT
+    // Skip gathering statistics for retained regions. Just verify that they have
+    // the expected amount of regions.
+    for (G1CSetCandidateGroup* group : candidates->retained_groups()) {
+      assert(group->length() == 1, "must be");
+    }
+#endif
+  }
+
   void print_summary_on(outputStream* out) {
     RegionTypeCounter* counters[] = { &_young, &_humongous, &_free, &_old, nullptr };
 
@@ -284,13 +327,24 @@ public:
       (*current)->print_cards_occupied_info_on(out, total_cards_occupied());
     }
 
-    // Largest sized rem set region statistics
-    HeapRegionRemSet* rem_set = max_rs_mem_sz_region()->rem_set();
-    out->print_cr("    Region with largest rem set = " HR_FORMAT ", "
-                  "size = " SIZE_FORMAT " occupied = " SIZE_FORMAT,
-                  HR_FORMAT_PARAMS(max_rs_mem_sz_region()),
-                  rem_set->mem_size(),
-                  rem_set->occupied());
+    // Largest sized single region rem set statistics
+    if (max_rs_mem_sz_region() != nullptr) {
+      HeapRegionRemSet* rem_set = max_rs_mem_sz_region()->rem_set();
+      out->print_cr("    Region with largest rem set = " HR_FORMAT ", "
+                    "size = " SIZE_FORMAT " occupied = " SIZE_FORMAT,
+                    HR_FORMAT_PARAMS(max_rs_mem_sz_region()),
+                    rem_set->mem_size(),
+                    rem_set->occupied());
+    }
+
+    if (max_cardset_mem_sz_group() != nullptr) {
+      G1CSetCandidateGroup* cset_group = max_cardset_mem_sz_group();
+      out->print_cr("    Collectionset Candidate Group with largest cardset = %u:(%u regions), "
+                    "size = " SIZE_FORMAT " occupied = " SIZE_FORMAT,
+                    cset_group->group_id(), cset_group->length(),
+                    cset_group->card_set()->mem_size(),
+                    cset_group->card_set()->occupied());
+    }
 
     HeapRegionRemSet::print_static_mem_size(out);
     G1CollectedHeap* g1h = G1CollectedHeap::heap();
@@ -335,5 +389,6 @@ void G1RemSetSummary::print_on(outputStream* out, bool show_thread_times) {
 
   HRRSStatsIter blk;
   G1CollectedHeap::heap()->heap_region_iterate(&blk);
+  blk.do_cset_groups();
   blk.print_summary_on(out);
 }

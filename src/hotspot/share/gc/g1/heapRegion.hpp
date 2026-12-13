@@ -40,6 +40,7 @@ class G1CardSet;
 class G1CardSetConfiguration;
 class G1CollectedHeap;
 class G1CMBitMap;
+class G1CSetCandidateGroup;
 class G1Predictions;
 class HeapRegionRemSet;
 class HeapRegion;
@@ -251,6 +252,10 @@ private:
   // Amount of dead data in the region.
   size_t _garbage_bytes;
 
+  // Approximate number of references to this region at the end of concurrent
+  // marking. We do not mark through all objects, so this is an estimate.
+  size_t _incoming_refs;
+
   inline void init_top_at_mark_start();
 
   // Data for young region survivor prediction.
@@ -357,6 +362,8 @@ public:
     return capacity() - known_live_bytes;
   }
 
+  size_t incoming_refs() const { return _incoming_refs; }
+
   inline bool is_collection_set_candidate() const;
 
   // Get the start of the unmarked area in this region.
@@ -378,8 +385,8 @@ public:
   inline void note_start_of_marking();
 
   // Notify the region that concurrent marking has finished. Passes the number of
-  // bytes between bottom and TAMS.
-  inline void note_end_of_marking(size_t marked_bytes);
+  // bytes between bottom and TAMS, and the estimate for incoming references.
+  inline void note_end_of_marking(size_t marked_bytes, size_t incoming_refs);
 
   // Notify the region that scrubbing has completed.
   inline void note_end_of_scrubbing();
@@ -520,8 +527,6 @@ public:
   void set_index_in_opt_cset(uint index) { _index_in_opt_cset = index; }
   void clear_index_in_opt_cset() { _index_in_opt_cset = InvalidCSetIndex; }
 
-  double calc_gc_efficiency();
-
   uint  young_index_in_cset() const { return _young_index_in_cset; }
   void clear_young_index_in_cset() { _young_index_in_cset = 0; }
   void set_young_index_in_cset(uint index) {
@@ -541,8 +546,8 @@ public:
   void install_surv_rate_group(G1SurvRateGroup* surv_rate_group);
   void uninstall_surv_rate_group();
 
-  void install_group_cardset(G1CardSet* group_cardset);
-  void uninstall_group_cardset();
+  void install_cset_group(G1CSetCandidateGroup* cset_group);
+  void uninstall_cset_group();
 
   void record_surv_words_in_group(size_t words_survived);
 

@@ -53,48 +53,52 @@ void HeapRegionRemSet::initialize(MemRegion reserved) {
   _heap_base_address = reserved.start();
 }
 
-void HeapRegionRemSet::uninstall_group_cardset() {
-  if (_saved_card_set != nullptr) {
-    _card_set = _saved_card_set;
-    _saved_card_set = nullptr;
-  }
+void HeapRegionRemSet::uninstall_cset_group() {
+  _cset_group = nullptr;
 }
 
-HeapRegionRemSet::HeapRegionRemSet(HeapRegion* hr,
-                                   G1CardSetConfiguration* config) :
+HeapRegionRemSet::HeapRegionRemSet(HeapRegion* hr) :
   _code_roots(),
-  _card_set_mm(config, G1CollectedHeap::heap()->card_set_freelist_pool()),
-  _card_set(new G1CardSet(config, &_card_set_mm)),
-  _saved_card_set(nullptr),
+  _cset_group(nullptr),
   _hr(hr),
   _state(Untracked) { }
+
+HeapRegionRemSet::~HeapRegionRemSet() {
+  assert(!is_added_to_cset_group(), "Still assigned to a CSet group");
+}
 
 void HeapRegionRemSet::clear_fcc() {
   G1FromCardCache::clear(_hr->hrm_index());
 }
 
 void HeapRegionRemSet::clear(bool only_cardset, bool keep_tracked) {
-  assert(_saved_card_set == nullptr, "pre-condition");
   if (!only_cardset) {
     _code_roots.clear();
   }
   clear_fcc();
-  _card_set->clear();
+
+  if (is_added_to_cset_group()) {
+    card_set()->clear();
+    assert(card_set()->occupied() == 0, "Should be clear.");
+  }
+
   if (!keep_tracked) {
     set_state_untracked();
   } else {
     assert(is_tracked(), "must be");
   }
-  assert(occupied() == 0, "Should be clear.");
 }
 
 void HeapRegionRemSet::reset_table_scanner() {
   _code_roots.reset_table_scanner();
-  _card_set->reset_table_scanner();
+  if (is_added_to_cset_group()) {
+    card_set()->reset_table_scanner();
+  }
 }
 
 G1MonotonicArenaMemoryStats HeapRegionRemSet::card_set_memory_stats() const {
-  return _card_set_mm.memory_stats();
+  assert(is_added_to_cset_group(), "pre-condition");
+  return cset_group()->card_set_memory_stats();
 }
 
 void HeapRegionRemSet::print_static_mem_size(outputStream* out) {

@@ -217,7 +217,7 @@ void G1CollectedHeap::register_humongous_candidate_region_with_region_attr(uint 
 }
 
 void G1CollectedHeap::register_new_survivor_region_with_region_attr(HeapRegion* r) {
-  _region_attr.set_new_survivor_region(r->hrm_index());
+  _region_attr.set_new_survivor_region(r->hrm_index(), r->has_pinned_objects());
 }
 
 void G1CollectedHeap::register_region_with_region_attr(HeapRegion* r) {
@@ -226,9 +226,8 @@ void G1CollectedHeap::register_region_with_region_attr(HeapRegion* r) {
 }
 
 void G1CollectedHeap::register_old_region_with_region_attr(HeapRegion* r) {
-  assert(!r->has_pinned_objects(), "must be");
   assert(r->rem_set()->is_complete(), "must be");
-  _region_attr.set_in_old(r->hrm_index(), r->rem_set()->is_tracked());
+  _region_attr.set_in_old(r->hrm_index(), true, r->has_pinned_objects());
   _rem_set->exclude_region_from_scan(r->hrm_index());
 }
 

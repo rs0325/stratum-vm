@@ -211,6 +211,8 @@ inline void HeapRegion::reset_after_full_gc_common() {
   // Everything above bottom() is parsable and live.
   reset_parsable_bottom();
 
+  _incoming_refs = 0;
+
   // Clear unused heap memory in debug builds.
   if (ZapUnusedHeapArea) {
     mangle_unused_area();
@@ -308,11 +310,12 @@ inline void HeapRegion::note_start_of_marking() {
   }
 }
 
-inline void HeapRegion::note_end_of_marking(size_t marked_bytes) {
+inline void HeapRegion::note_end_of_marking(size_t marked_bytes, size_t incoming_refs) {
   assert_at_safepoint();
 
   if (top_at_mark_start() != bottom()) {
     _garbage_bytes = byte_size(bottom(), top_at_mark_start()) - marked_bytes;
+    _incoming_refs = incoming_refs;
   }
 
   if (needs_scrubbing()) {
@@ -328,6 +331,7 @@ inline void HeapRegion::init_top_at_mark_start() {
   reset_top_at_mark_start();
   _parsable_bottom = bottom();
   _garbage_bytes = 0;
+  _incoming_refs = 0;
 }
 
 inline void HeapRegion::reset_top_at_mark_start() {
@@ -575,12 +579,12 @@ inline void HeapRegion::add_pinned_object_count(size_t value) {
   Atomic::add(&_pinned_object_count, value, memory_order_relaxed);
 }
 
-inline void HeapRegion::install_group_cardset(G1CardSet* group_cardset) {
-  _rem_set->install_group_cardset(group_cardset);
+inline void HeapRegion::install_cset_group(G1CSetCandidateGroup* cset_group) {
+  _rem_set->install_cset_group(cset_group);
 }
 
-inline void HeapRegion::uninstall_group_cardset() {
-  _rem_set->uninstall_group_cardset();
+inline void HeapRegion::uninstall_cset_group() {
+  _rem_set->uninstall_cset_group();
 }
 
 #endif // SHARE_GC_G1_HEAPREGION_INLINE_HPP

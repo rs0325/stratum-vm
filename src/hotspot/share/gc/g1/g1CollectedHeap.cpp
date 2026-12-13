@@ -1248,8 +1248,7 @@ G1CollectedHeap::G1CollectedHeap() :
   _rem_set(nullptr),
   _card_set_config(),
   _card_set_freelist_pool(G1CardSetConfiguration::num_mem_object_types()),
-  _young_regions_cardset_mm(card_set_config(), card_set_freelist_pool()),
-  _young_regions_cardset(card_set_config(), &_young_regions_cardset_mm),
+  _young_regions_cset_group(card_set_config(), &_card_set_freelist_pool, 1u /* group_id */),
   _cm(nullptr),
   _cm_thread(nullptr),
   _cr(nullptr),
@@ -2381,10 +2380,12 @@ void G1CollectedHeap::verify_region_attr_remset_is_tracked() {
   public:
     virtual bool do_heap_region(HeapRegion* r) {
       G1CollectedHeap* g1h = G1CollectedHeap::heap();
-      bool const remset_is_tracked = g1h->region_attr(r->bottom()).remset_is_tracked();
-      assert(r->rem_set()->is_tracked() == remset_is_tracked,
-             "Region %u remset tracking status (%s) different to region attribute (%s)",
-             r->hrm_index(), BOOL_TO_STR(r->rem_set()->is_tracked()), BOOL_TO_STR(remset_is_tracked));
+      G1HeapRegionAttr attr = g1h->region_attr(r->bottom());
+      bool const remset_is_tracked = attr.remset_is_tracked();
+      assert((r->rem_set()->is_tracked() == remset_is_tracked) ||
+             (attr.is_new_survivor() && remset_is_tracked),
+             "Region %u (%s) remset tracking status (%s) different to region attribute (%s)",
+             r->hrm_index(), r->get_type_str(), BOOL_TO_STR(r->rem_set()->is_tracked()), BOOL_TO_STR(remset_is_tracked));
       return false;
     }
   } cl;
@@ -2393,6 +2394,12 @@ void G1CollectedHeap::verify_region_attr_remset_is_tracked() {
 #endif
 
 void G1CollectedHeap::start_new_collection_set() {
+  // Clear current young cset group to allow adding.
+  // It is fine to clear it this late - evacuation does not add any remembered sets
+  // by itself, but only marks cards.
+  // The regions had their association to this group already removed earlier.
+  young_regions_cset_group()->clear();
+
   collection_set()->start_incremental_building();
 
   clear_region_attr();
@@ -2773,7 +2780,7 @@ bool G1CollectedHeap::is_old_gc_alloc_region(HeapRegion* hr) {
 void G1CollectedHeap::set_region_short_lived_locked(HeapRegion* hr) {
   _eden.add(hr);
   _policy->set_region_eden(hr);
-  hr->install_group_cardset(young_regions_cardset());
+  young_regions_cset_group()->add(hr);
 }
 
 #ifdef ASSERT
@@ -2983,14 +2990,20 @@ HeapRegion* G1CollectedHeap::new_gc_alloc_region(size_t word_size, G1HeapRegionA
     if (type.is_survivor()) {
       new_alloc_region->set_survivor();
       _survivor.add(new_alloc_region);
+      // The remembered set/group cardset for this region will be installed at the
+      // end of GC in G1CollectionSet::add_survivor_regions(). Cannot do that right
+      // now because we still need the current young gen cardset group.
+      // However, register with the attribute table to collect remembered set entries
+      // immediately as it is the only source for determining the need for remembered
+      // set tracking during GC.
       register_new_survivor_region_with_region_attr(new_alloc_region);
-      // Install the group cardset.
-      new_alloc_region->install_group_cardset(young_regions_cardset());
     } else {
       new_alloc_region->set_old();
+      // Update remembered set/cardset.
+      _policy->remset_tracker()->update_at_allocate(new_alloc_region);
+      // Synchronize with region attribute table.
+      register_region_with_region_attr(new_alloc_region);
     }
-    _policy->remset_tracker()->update_at_allocate(new_alloc_region);
-    register_region_with_region_attr(new_alloc_region);
     _hr_printer.alloc(new_alloc_region);
     return new_alloc_region;
   }
@@ -3148,5 +3161,7 @@ void G1CollectedHeap::finish_codecache_marking_cycle() {
 }
 
 void G1CollectedHeap::prepare_group_cardsets_for_scan() {
-  _young_regions_cardset.reset_table_scanner_for_groups();
+  young_regions_cardset()->reset_table_scanner_for_groups();
+
+  collection_set()->prepare_groups_for_scan();
 }
