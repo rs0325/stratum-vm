@@ -234,21 +234,35 @@ ifeq ($(ENABLE_FALLBACK_LINKER), true)
 endif
 
 ################################################################################
-# Create SIMD sort library (Linux x86_64 + C2 + GCC)
+# Create SIMD sort library (Linux x86_64 GCC / Windows x86_64 MSVC + C2)
 
-ifeq ($(call isTargetOs, linux)+$(call isTargetCpu, x86_64)+$(INCLUDE_COMPILER2)+$(filter $(TOOLCHAIN_TYPE), gcc), true+true+true+gcc)
-  $(eval $(call SetupJdkLibrary, BUILD_LIB_SIMD_SORT, \
-      NAME := simdsort, \
-      TOOLCHAIN := TOOLCHAIN_LINK_CXX, \
-      OPTIMIZATION := HIGH, \
-      CFLAGS := $(CFLAGS_JDKLIB), \
-      CXXFLAGS := $(CXXFLAGS_JDKLIB) -std=c++17, \
-      DISABLED_WARNINGS_gcc := unused-variable, \
-      LDFLAGS := $(LDFLAGS_JDKLIB) \
-          $(call SET_SHARED_LIBRARY_ORIGIN), \
-      LIBS := $(LIBCXX), \
-      LIBS_linux := -lc -lm -ldl, \
-  ))
+ifeq ($(call isTargetCpu, x86_64)+$(INCLUDE_COMPILER2), true+true)
+  ifneq ($(filter linux+gcc windows+microsoft, $(OPENJDK_TARGET_OS)+$(TOOLCHAIN_TYPE)), )
+    ifeq ($(TOOLCHAIN_TYPE), microsoft)
+      SIMDSORT_CXXFLAGS := $(filter-out -std:c++14, $(CXXFLAGS_JDKLIB)) -std:c++17
+      SIMDSORT_AVX2_CXXFLAGS := -arch:AVX2
+      SIMDSORT_AVX512_CXXFLAGS := -arch:AVX512
+    else
+      SIMDSORT_CXXFLAGS := $(CXXFLAGS_JDKLIB) -std=c++17
+      SIMDSORT_AVX2_CXXFLAGS :=
+      SIMDSORT_AVX512_CXXFLAGS :=
+    endif
 
-  TARGETS += $(BUILD_LIB_SIMD_SORT)
+    $(eval $(call SetupJdkLibrary, BUILD_LIB_SIMD_SORT, \
+        NAME := simdsort, \
+        TOOLCHAIN := TOOLCHAIN_LINK_CXX, \
+        OPTIMIZATION := HIGHEST, \
+        CFLAGS := $(CFLAGS_JDKLIB), \
+        CXXFLAGS := $(SIMDSORT_CXXFLAGS), \
+        avx2-x86_64-qsort.cpp_CXXFLAGS := $(SIMDSORT_AVX2_CXXFLAGS), \
+        avx512-x86_64-qsort.cpp_CXXFLAGS := $(SIMDSORT_AVX512_CXXFLAGS), \
+        DISABLED_WARNINGS_gcc := unused-variable, \
+        LDFLAGS := $(LDFLAGS_JDKLIB) \
+            $(call SET_SHARED_LIBRARY_ORIGIN), \
+        LIBS := $(LIBCXX), \
+        LIBS_linux := -lc -lm -ldl, \
+    ))
+
+    TARGETS += $(BUILD_LIB_SIMD_SORT)
+  endif
 endif

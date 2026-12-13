@@ -79,7 +79,7 @@ struct zmm_vector<int32_t> {
     }
 
     static opmask_t get_partial_loadmask(uint64_t num_to_read) {
-        return ((0x1ull << num_to_read) - 0x1ull);
+        return static_cast<opmask_t>((0x1ull << num_to_read) - 0x1ull);
     }
     template <int scale>
     static halfreg_t i64gather(__m512i index, void const *base) {
@@ -174,7 +174,7 @@ struct zmm_vector<float> {
         return _mm512_cmp_ps_mask(x, y, _CMP_GT_OQ);
     }
     static opmask_t get_partial_loadmask(uint64_t num_to_read) {
-        return ((0x1ull << num_to_read) - 0x1ull);
+        return static_cast<opmask_t>((0x1ull << num_to_read) - 0x1ull);
     }
     static int32_t convert_mask_to_int(opmask_t mask) { return mask; }
     template <int type>

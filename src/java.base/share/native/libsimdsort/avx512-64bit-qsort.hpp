@@ -91,7 +91,7 @@ struct zmm_vector<int64_t> {
         return _mm512_cmp_epi64_mask(x, y, _MM_CMPINT_GT);
     }
     static opmask_t get_partial_loadmask(uint64_t num_to_read) {
-        return ((0x1ull << num_to_read) - 0x1ull);
+        return static_cast<opmask_t>((0x1ull << num_to_read) - 0x1ull);
     }
     static opmask_t eq(reg_t x, reg_t y) {
         return _mm512_cmp_epi64_mask(x, y, _MM_CMPINT_EQ);
@@ -205,7 +205,7 @@ struct zmm_vector<double> {
         return _mm512_cmp_pd_mask(x, y, _CMP_EQ_OQ);
     }
     static opmask_t get_partial_loadmask(uint64_t num_to_read) {
-        return ((0x1ull << num_to_read) - 0x1ull);
+        return static_cast<opmask_t>((0x1ull << num_to_read) - 0x1ull);
     }
     static int32_t convert_mask_to_int(opmask_t mask) { return mask; }
     template <int type>
@@ -323,7 +323,7 @@ struct avx512_64bit_swizzle_ops {
         if constexpr (scale == 2) {
             return swap_n<vtype, 2>(reg);
         } else if constexpr (scale == 4) {
-            constexpr uint64_t mask = 0b00011011;
+            constexpr int mask = 0b00011011;
             v = _mm512_permutex_epi64(v, mask);
         } else if constexpr (scale == 8) {
             return vtype::reverse(reg);
