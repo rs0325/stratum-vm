@@ -36,7 +36,7 @@ inline void G1CollectionSet::merge_cardsets_for_collection_groups(CardOrRangeVis
     return;
   }
 
-  uint start_pos = (worker_id * length) / num_workers;
+  uint start_pos = (uint)(((uint64_t)worker_id * length) / num_workers);
   uint cur_pos = start_pos;
   do {
     HeapRegionRemSet::iterate_for_merge(collection_set_groups()->at(offset + cur_pos)->card_set(), cl);

@@ -510,7 +510,6 @@ JavaThread::JavaThread() :
   set_requires_cross_modify_fence(false);
 
   pd_initialize();
-  assert(deferred_card_mark().is_empty(), "Default MemRegion ctor");
 }
 
 JavaThread::JavaThread(bool is_attaching_via_jni) : JavaThread() {
@@ -1322,9 +1321,6 @@ void JavaThread::pop_jni_handle_block() {
 }
 
 void JavaThread::oops_do_no_frames(OopClosure* f, CodeBlobClosure* cf) {
-  // Verify that the deferred card marks have been flushed.
-  assert(deferred_card_mark().is_empty(), "Should be empty during GC");
-
   // Traverse the GCHandles
   Thread::oops_do_no_frames(f, cf);
 

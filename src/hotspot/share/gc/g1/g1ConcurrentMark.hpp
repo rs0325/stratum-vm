@@ -602,6 +602,8 @@ public:
 
   uint completed_mark_cycles() const;
 
+  uint worker_id_offset() const { return _worker_id_offset; }
+
   bool has_aborted()      { return _has_aborted; }
 
   void print_summary_info();
