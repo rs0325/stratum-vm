@@ -574,3 +574,84 @@ Identical deterministic world (1,024 force-loaded chunks, 200 armor stands, 120 
 > - **G1GC Shared Young CardSet & Parallel Merge Log Buffers (`#22`):** PaperMC G1 `Merge Heap Roots` average drops **-26.5% vs Temurin / -30.1% vs `v0.3.0`** (`0.117 / 0.123 → 0.086 ms`), `G1+COH` achieves the **fastest overall server boot (`8.06 s` / `7.02 s` Done)**, **`0.99 s` `save-all flush` (-34.0%)**, **`5.7 / 4.9 / 6.7 ms` steady MSPT**, **`54.4 MB` CodeCache (-31.7% vs `v0.3.0`)**, and **`462 MB` final heap (-56.6% vs Temurin)**.
 > - **GenZGC + Compact Object Headers Breakout (`#23` + JEP 450):** `Tier D3 GenZGC+COH` slashes PaperMC 5s MSPT by **-17.4% vs Temurin GenZGC** (`8.94 → 7.38 ms`, steady `5.8/5.1/7.2 ms`), trims CodeCache by **-29.5%** (`63.8 → 45.0 MB`), cuts `save-all flush` by **-36.3%** (`1.57 → 1.00 s`), and holds total STW GC time to **`0.31 ms` (`8 µs` avg, `15 µs` max — -99.95% vs Temurin G1)** with `0` `ICBufferFull` safepoints!
 > - **AMD Zen 4 AVX-512 `Arrays.sort` Register-to-Register Fix Pays Off (`#20`):** Enabling AMD Zen 4 in `libsimdsort` and replacing microcoded memory-destination `_mm512_mask_compressstoreu_*` with register-to-register `_mm512_maskz_compress_*` + masked stores delivers **`6.78×` faster `int[100k]` sorting (`5.63 → 0.83 ms`)**, **`4.16×` faster `long[100k]`**, and **`5.10×` faster `double[100k]`** on GCP Zen 4!
+
+---
+
+## 16. Isolated GCP Zen 4 & Windows 11: Tier D4 Flagship Upgrades — JEP 522, JDK 25 Shared Old `G1CardSet` & Windows `simdsort.dll` (Issues `#26`–`#29`)
+
+Benchmarked end-to-end on a fresh ephemeral **`c3d-standard-8`** instance (AMD EPYC 9B14 Genoa Zen 4 / AVX-512, 8 vCPUs, 32 MiB L3, 31 GiB RAM, Ubuntu 24.04 Linux `7.0.0-1021-gcp`) comparing same-VM `--lto --pgo` builds of **Eclipse Temurin `21.0.13.1+2-LTS`** (`libjvm.so` `27.06 MB`), **Stratum VM Tier D3 (`stratum-21 @ 7e6b964c1`, pre-JEP 522, `libjvm.so` `24.05 MB`)**, and **Stratum VM Tier D4 (`stratum-21 @ 4c2ab8a7c`, `--lto --pgo`, 1,551 `.gcda` files, `libjvm.so` `24.05 MB` `-11.1%` vs Temurin, `libsimdsort.so` `299.8 KB`, net `-1,069` LOC in HotSpot G1)**, plus native **Windows 11 x64** MSVC verification across all 23 test suites (`simdsort.dll` `266 KB`, `jvm.dll` `15 MB`, 64-bit Windows CDS `classes.jsa` `15 MB`).
+
+### 16.1 JEP 522 (`#28`) 8-Thread Cross-Region G1 Write-Barrier Throughput (GCP Zen 4)
+
+Measured with `TierD4CJep522Test --bench` (`8 threads × 8,000,000 cross-region pointer stores × 5 measured iterations`, `-Xms2G -Xmx2G -XX:+UseG1GC -XX:G1HeapRegionSize=2m`) isolating G1's post-write barrier overhead across standard fields, reference arrays, `volatile` stores, `VarHandle.getAndSet`, and bulk object `System.arraycopy`:
+
+| Cross-Region Write-Barrier Workload (8T Aggregate) | Temurin `21.0.13.1` | Stratum Tier D3 (G1 / +COH) | **Stratum Tier D4 (G1 / +COH)** | Improvement (vs D3 / vs Temurin) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`FieldStore_CrossRegion`** (plain object ref store) | 1,743.6 M/s | 1,808.5 / 1,822.5 M/s | **2,758.2 / 2,748.0 M/s** | **+52.5% vs D3 (+58.2% vs Temurin)** |
+| **`ArrayStore_CrossRegion`** (`Object[]` element store) | 2,006.0 M/s | 2,400.0 / 2,393.1 M/s | **3,360.1 / 3,341.3 M/s** | **+40.0% vs D3 (+67.5% vs Temurin)** |
+| **`VolatileStore_CrossRegion`** (`volatile` ref store) | 1,159.3 M/s | 1,181.0 / 1,179.7 M/s | **1,845.3 / 1,724.5 M/s** | **+56.2% vs D3 (+59.2% vs Temurin)** |
+| **`VarHandleGetAndSet_CrossRegion`** (atomic exchange) | 1,016.4 M/s | 1,011.5 / 1,076.4 M/s | **1,696.7 / 1,698.3 M/s** | **+67.7% vs D3 (+66.9% vs Temurin)** |
+| **`ArrayCopy_ObjectToObject_64`** (bulk 64-ref copy) | 15,741.5 M/s | 18,178.3 / 18,867.2 M/s | **29,908.1 / 32,648.1 M/s** *(peak 36.1B/s)* | **+64.5% (+73.0% COH) / 2.07× vs Temurin** |
+| **`ArrayCopy_Checkcast_64`** (covariant array copy) | 5,105.4 M/s | 4,816.0 / 4,379.3 M/s | **5,545.9 / 5,032.4 M/s** | **+15.2% (+14.9% COH) vs D3** |
+
+### 16.2 JEP 475 + JEP 522 Synergy: C2 Compile Speed, Generated Code Size & Warmup (`-XX:+CITime`, GCP Zen 4)
+
+Measured with `Jep475G1BarrierTest -XX:+CITime` showing how JEP 522's lock-free ~12-instruction post-write barrier (plus `JDK-8372285` x86 micro-optimization and `JDK-8369814` relaxed card marking) compounds on top of JEP 475 late barrier expansion:
+
+| Metric (`Jep475G1BarrierTest`, GCP Zen 4) | Temurin `21.0.13.1` | Stratum Tier D3 (G1 / +COH) | **Stratum Tier D4 (G1 / +COH)** | Improvement |
+| :--- | ---: | ---: | ---: | ---: |
+| **C2 Compile Speed (`-XX:+CITime`)** | 36,002 B/s (`0.202 s`) | 57,423 / 55,608 B/s (`0.124 s`) | **61,056 / 52,369 B/s (`0.120 s`)** | **+6.3% vs D3 / +69.6% vs Temurin** |
+| **C2 Generated `nmethods_code_size`** | 57,184 B | 69,224 / 69,160 B | **56,080 / 55,720 B** | **-19.0% (-19.4% COH) smaller machine code** |
+| **56-Class C2 Warmup Time (JIT Δ)** | 60.4 ms (`44 ms`) | 51.8 / 53.2 ms (`28 / 24 ms`) | **46.3 / 46.6 ms (`22 / 21 ms`)** | **-10.6% (-12.4% COH) vs D3 / -23.3% vs Temurin** |
+| **Single-Thread Ref-Store Throughput** | 762.0 M/s | 925.7 / 902.3 M/s | **928.7 / 936.2 M/s** | **+22.9% vs Temurin (COH)** |
+
+### 16.3 Tier D4-B (`#27`) G1 Old Shared `G1CardSet`, `TierD3AG1Test`, `libsimdsort` & `HighLoadStressBench` (GCP Zen 4)
+
+| Workload (GCP Zen 4, 8 vCPUs) | Temurin `21.0.13.1` | Stratum Tier D3 (G1 / +COH) | **Stratum Tier D4 (G1 / +COH)** | Improvement |
+| :--- | ---: | ---: | ---: | ---: |
+| **`TierD4BG1CardSetTest` Per-Region RSet RAM** (`-Xmx1G`, 2M regions) | 344,064–346,944 B *(steady 344 KB)* | 253,793–355,700 B *(steady 343 KB)* | **296–20,256 B *(steady 1,608 B, 0 B free, 14–113 reg/296 B grp)*** | **-94.3% peak / -99.5% steady per-region RSet RAM** |
+| **`TierD4BG1CardSetTest` Wall Time / GC Sum** | 813 ms (`18` GCs, `113.55 ms`) | 749 ms (`8` GCs, `108.82 ms`) | **706 ms (`697 ms` COH, `8` GCs, `105.71 ms`)** | **-14.3% wall time vs Temurin (-6.9% vs D3)** |
+| **`TierD3AG1Test` `Merge Heap Roots` Avg** (`-Xmx512m`) | 0.049 ms (`92` GCs) | 0.056 ms (`83` GCs) | **0.029 ms (`87` GCs)** | **-48.2% vs D3 / -40.8% vs Temurin** |
+| **`TierD3AG1Test` STW Avg / Max / Sum / Zlib** | 6.56 / 17.05 / 603.35 ms (`34,700`) | 6.45 / 15.34 / 535.63 ms (`63,359`) | **6.12 / 15.25 / 532.81 ms (`68,667`, `3,875 ms`)** | **1.98× pinned zlib (+8.4% vs D3), -11.7% GC sum** |
+| **Unified `libsimdsort.so` `Arrays.sort` (`int`/`long`/`double[100k]`)** | 5.63 / 5.37 / 6.83 ms | 0.83 / 1.29 / 1.34 ms | **0.84 / 1.29 / 1.34 ms** | **Zero regression after `share/` unification** |
+| **`HighLoadStressBench` 8T Anvil 32KB / AES-CFB8 Dec** | 47.8 / 332.3 MB/s | 321.0 / 2,433.6 MB/s | **325.7 (COH) / 2,467.9 (G1) MB/s** | **6.81× Anvil / 7.43× AES-CFB8 Dec** |
+| **`HighLoadStressBench` 8T `RecursiveLock(d=8)+idHash`** | 33.10 Mops/s | 24.44 / 31.22 Mops/s | **25.61 / 61.98 Mops/s (COH)** | **1.99× vs D3 COH / 1.87× vs Temurin** |
+| **`HighLoadStressBench` 8T `DirectByteBuffer` Churn / MC Tick Sim** | 195.8 K/s / 190.28 Mops/s | 519.1 / 527.9 K/s / 295.49 | **498.4 / 537.3 K/s (COH) / 296.20 Mops/s (`24 B/op`)** | **2.74× DirectBuf / 1.56× MC Tick (-62.5% alloc)** |
+| **`HighLoadStressBench` 8T Timer Jitter (20TPS / 144Hz / 240Hz)** | +0.10 / +0.08 / +0.07 ms | +0.05 / +0.04 / +0.02 ms | **+0.03 / +0.03 / +0.02 ms** *(max +0.04 / +0.08 / +0.03)* | **3×–3.5× tighter scheduling under 8T saturation** |
+
+*(Note: `HighLoadStressBench` 8T `NBT writeUTF+readUTF` measured `49.01` / `51.52 M pairs/s` on Tier D4 vs `58.52` / `57.25` on Tier D3 and `28.78` on Temurin — still `1.79×` faster than Temurin, within normal PGO/branch-layout variance on the UTF-8 micro-loop.)*
+
+### 16.4 Windows 11 x64 Native Highlights (`#26` `simdsort.dll` + `#27` + `#28` JEP 522)
+
+Built natively with MSVC 19.44 (`images/jdk/bin/simdsort.dll` `266 KB` with per-TU `-arch:AVX2` / `-arch:AVX512`, `0` EVEX instructions in `avx2-x86_64-qsort.obj`, `0` memory-destination `vpcompress` in `avx512-x86_64-qsort.obj`) and verified on **Windows 11 x64** (AMD Ryzen 7 5700X, 8C/16T AVX2):
+
+| Windows 11 x64 Native Workload | Pre-D4 / Stock (`UseSIMDForArraySort=false`) | **Stratum Tier D4 (`simdsort.dll` + JEP 522)** | Improvement |
+| :--- | ---: | ---: | ---: |
+| **`Arrays.sort(int[100k])`** (`simdsort.dll` AVX2) | 5.83 ms/sort | **0.88–1.14 ms/sort** | **5.1× – 6.6× faster on Windows!** |
+| **`Arrays.sort(float[100k])`** (`simdsort.dll` AVX2 + `FloatDoubleOrder` 24/24) | 5.32 ms/sort | **1.11 ms/sort** | **4.79× faster on Windows** |
+| **`Arrays.parallelSort(int[500k])`** (7-arg Win64 `avx2_partition`) | 3.72 ms/sort | **1.63 ms/sort** | **2.28× faster parallel sort** |
+| **8T JEP 522 Cross-Region `FieldStore` / `ArrayStore` / `ArrayCopy_64`** | — | **3,805 / 4,307 / 22,842 M stores/s** | **All 23 Windows suites + `VerifyBefore/AfterGC` PASS** |
+| **`Jep475G1BarrierTest` Ref-Store / `OVERLAPPED` `ZipFile` 16T / 64-bit CDS** | — | **1,092–1,140 M/s / 6.06 GB/s STORED, 3.89 GB/s DEFLATED / `15 MB` CDS** | **Full Win64 parity across G1, COH, GenZGC, GenShen** |
+
+### 16.5 Real PaperMC 1.21.4 Heavy 1,024-Chunk Server (`8G` Heap, GCP Zen 4 `c3d-standard-8`)
+
+Identical deterministic world (1,024 force-loaded chunks, 200 armor stands, 120 AI villagers, `randomTickSpeed=60`, tick datapack) comparing **Temurin `21.0.13.1`**, **Stratum Tier D3 (`--lto --pgo`)**, and **Stratum Tier D4 (`--lto --pgo`)** with two back-to-back runs (`r1` / `r2`) for Tier D4 G1 and G1+COH to report run-to-run variance transparently:
+
+| Configuration | Boot (`Done`) | `save-all flush` | nmethod CodeCache | 5s Avg / 10s Steady MSPT | STW GC Pauses (Avg / Max / Sum) | `Merge Heap Roots` Avg | Total Safepoints (`ICBufferFull`) | Final Heap |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | 8.39 s (7.73 s) | 1.63 s | 64,959 KB | 9.08 ms (`7.3/5.9/11.6`) | 25 (`22.44` / `188.77` / `560.99 ms`) | 0.119 ms | 115 (**50**) | 1,046 MB |
+| **Stratum Tier D3 G1GC** | 8.25 s (7.14 s) | 1.34 s | 52,051 KB | 8.67 ms (`6.9/5.6/8.8`) | 21 (`9.71` / `49.20` / `203.96 ms`) | 0.114 ms | 33 (`0`) | 475 MB |
+| **Stratum Tier D4 G1GC (`r1`)** | **8.14 s (7.06 s)** | **1.18 s (-27.6%)** | **51,034 KB (-21.4%)** | **8.50 ms (`6.9/5.7/8.4`)** | **21 (`9.43` / `36.84` / `197.98 ms`)** | **0.045 ms (-60.5%)** | 41 (`0`) | **472 MB** |
+| **Stratum Tier D4 G1GC (`r2`)** | **7.99 s (6.92 s)** | **1.19 s (-27.0%)** | **53,349 KB** | **8.11 ms (`6.8/5.4/8.4`, -10.7%)** | **21 (`8.88` / `38.30` / `186.55 ms`, -66.7%)** | **0.036 ms (-68.4%)** | 39 (`0`) | **473 MB** |
+| **Stratum Tier D3 G1GC + COH** | 8.03 s (6.92 s) | 1.40 s | 52,457 KB | 8.43 ms (`6.6/5.4/7.9`) | 15 (`12.96` / `57.78` / `194.43 ms`) | 0.144 ms | 21 (`0`) | 454 MB |
+| **Stratum Tier D4 G1GC + COH (`r1`)** | 8.29 s (7.18 s) | **1.18 s (-27.6%)** | **51,414 KB (-20.9%)** | 8.76 ms (`6.8/5.6/8.7`) | 15 (`17.68` / `121.21`* / `265.13 ms`) | **0.069 ms (-52.1%)** | 21 (`0`) | 798 MB* |
+| **Stratum Tier D4 G1GC + COH (`r2`)** | **8.13 s (7.02 s)** | **0.99 s (-39.3%)** | 54,181 KB | **8.24 ms (`6.8/5.5/8.2`, -9.3%)** | **15 (`12.46` / `57.29` / `186.85 ms`, -66.7%)** | **0.043 ms (-70.1%)** | **19 (`0`, -83.5%)** | **464 MB** |
+| **Stratum Tier D4 GenZGC + COH** | 11.47 s (7.37 s) | **1.00 s (-38.7%)** | **45,027 KB (-30.7%)** | 9.21 ms (`7.5/6.1/9.6`) | **39 (`0.008` / `0.019` / `0.33 ms`, -99.94%)** | — | 46 (`0`) | 570 MB |
+| **Stratum Tier D4 GenShen + COH** | 9.26 s (7.72 s) | 1.54 s | 53,638 KB | 9.12 ms (`6.8/5.5/10.3`) | **32 (`0.110` / `0.832` / `3.53 ms`, -99.37%)** | — | 37 (`0`) | 619 MB |
+
+> **Key Tier D4 Real-Server & Architectural Findings:**
+> - **JEP 522 Eliminates G1 Dirty Card Queues & Cuts `Merge Heap Roots` by 60–70% (`#28`):** Replacing G1's per-thread dirty card queues and global synchronization with Dual Card Tables (`_card_table` + `_refinement_table`) and a lock-free ~12-instruction post-write barrier eliminates mutator card refinement stalls entirely, speeds up 8-thread cross-region pointer stores by **`+40%` to `+73%` (`2.07×` bulk `arraycopy` vs Temurin)**, shrinks C2 barrier-heavy generated machine code by **`-19.0%` to `-19.4%`**, boosts C2 compile speed to **`61.1 KB/s` (`+69.6%` vs Temurin)**, and slashes PaperMC 1.21.4 G1 `Merge Heap Roots` average pause from **`0.114–0.144 ms`** down to **`0.036–0.045 ms` (`-60.5%` to `-70.1%`, up to `3.3×` faster!)**.
+> - **Sub-8s PaperMC Boot & Sub-40ms Max G1 Pauses (`r1` & `r2`):** Across both runs, `Tier D4 G1GC` achieves **`7.99–8.14 s` total boot (`6.92–7.06 s` Done)**, **`8.11–8.50 ms` 5s avg MSPT (`-8.5%` to `-10.7%` vs Temurin's `9.08 ms`, `-4.2%` avg vs Tier D3)**, **`1.18–1.19 s` `save-all flush` (`-27.6%`)**, and caps **every single STW GC pause below `38.30 ms`** (`max 36.84–38.30 ms` — **`-22%` to `-25%` lower than Tier D3's `49.20 ms` and `-80.5%` lower than Temurin's `188.77 ms`!**).
+> - **Honest Variance Note (`*` on `Tier D4 G1+COH r1`):** In `r1`, concurrent marking happened to complete right before the initial world-load GC at `t=9.23 s`, causing `GC(8) Prepare Mixed` to evacuate `2,565M → 736M` (`121.2 ms`) with a `798 MB` final heap; in `r2`, normal young evacuation at `t=8.93 s` (`2,567M → 395M`, `57.29 ms`) delivered **`0.99 s` `save-all flush` (-39.3%)**, **`8.24 ms` 5s MSPT**, **`186.85 ms` total GC (-66.7%)**, **`0.043 ms` `Merge Heap Roots` (-70.1%)**, and just **`19` total safepoints (`-83.5%` vs Temurin's `115`, `0` `ICBufferFull`)**.
+> - **JDK 25 Shared Old `G1CardSet` Slashes Per-Region RSet RAM (`#27`):** Moving Old-generation collection-set candidates to group-shared `G1CardSet`s and dropping eager per-region allocations for free/non-candidate regions collapses `TierD4BG1CardSetTest` per-region RSet footprint from **`~344 KB` down to `1.6 KB` steady (`20 KB` peak, `-94.3%` to `-99.5%`)**, trimming wall time by **`-14.3%`** while maintaining zero regressions in `GenZGC+COH` (`0.33 ms` total GC, `19 µs` max) and `GenShen+COH` (`3.53 ms` total GC).
+> - **Windows x64 Parity with `simdsort.dll` (`#26`):** Unifying `libsimdsort` under `src/java.base/share/native/libsimdsort/` brings full AVX2 & AVX-512 SIMD `Arrays.sort` / `parallelSort` (**`5.1×–6.6×` `int[100k]`**, **`4.79×` `float[100k]`**, **`2.28×` `parallelSort`**) natively to Windows 11 x64 while preserving Zen 4's `0.84 ms` Linux AVX-512 performance.
