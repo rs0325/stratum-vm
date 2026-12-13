@@ -510,3 +510,67 @@ Identical deterministic world (1,024 force-loaded chunks, 200 armor stands, 120 
 > - **Faster Boot & Chunk Saves Across Every Collector:** Tier D1+D2 boots **`-0.36 s` to `-0.90 s` faster** than `v0.3.0` (`G1`: `8.09 s` total / `7.04 s` Done; `GenShen+COH`: `9.16 → 8.26 s`), while staged `libdeflate` pushes `save-all flush` down to **`1.03–1.05 s` (-29.5% to -30.9% vs Temurin `1.49 s`)**.
 > - **Fastest Overall MSPT + Sub-Millisecond STW Pauses:** `Tier D1+D2 GenShen` (with zero `-XX:+UnlockExperimentalVMOptions` and new `StratumProfile` GenShen ergonomics) achieves the **lowest MSPT across all 9 runs (`7.78 ms` avg, `5.9 / 4.9 / 8.2 ms` 10s steady)** with **`80 µs` avg / `0.350 ms` max / `2.55 ms` total STW pauses (-99.57% vs Temurin's `588.0 ms`)**.
 > - **Zen 4 Hardware Validation Caught Real Regressions Before Release:** Initial Zen 4 runs uncovered a `-35%` regression on 4 MB L3-resident `arraycopy` from `JDK-8310159`'s `2.5 MB` non-temporal threshold (fixed by raising `large_threshold` to `16 MB`, restoring `43.4–43.8 GB/s`) and a `2.8–5.8×` regression from a partial `ForkJoinPool` `JDK-8336707` backport without JDK 22/23's `JDK-8288899` rewrite (cleanly reverted to JDK 21's proven FJP).
+
+---
+
+## 15. Isolated GCP Zen 4 & Windows 11: Tier D2-D/E + Tier D3 Integrated Benchmarks (Issues `#20`–`#25`)
+
+Benchmarked end-to-end on a fresh ephemeral **`c3d-standard-8`** instance (AMD EPYC 9B14 Genoa Zen 4 / AVX-512, 8 vCPUs, 32 MiB L3, 31 GiB RAM, Ubuntu 24.04 Linux 7.0.0-gcp) comparing **Eclipse Temurin `21.0.13.1`**, **Stratum VM `v0.3.0`** (official LTO+PGO release), and **Stratum VM Tier D2-D/E + Tier D3 (`stratum-21 @ 5ea16c0e9`, `--lto --pgo`, 1,551 `.gcda` files, `libjvm.so` `24.05 MB` `-12.5%` vs `v0.3.0`, `libsimdsort.so` `299.8 KB`)**, plus native **Windows 11 x64** verification across all 29 test suites (including Win64 ABI VEX-256 `VPCLMULQDQ` CRC32/CRC32C and 64-bit Windows CDS archived heap).
+
+### 15.1 Tier D2-D (`#20`), Tier D2-E (`#21`) & Tier D3-C (`#24`) Microbenchmarks (GCP Zen 4)
+
+| Benchmark | Temurin `21.0.13.1` | Stratum `v0.3.0` | **Stratum Tier D2-D/E + D3** | Improvement |
+| :--- | ---: | ---: | ---: | ---: |
+| **Zen 4 AVX-512 SIMD `Arrays.sort` `int[100k]`** (`libsimdsort.so` + reg-to-reg fix) | 5.63 ms | 5.54 ms | **0.83 ms** | **6.78× faster** |
+| **Zen 4 AVX-512 SIMD `Arrays.sort` `long[100k]` / `double[100k]`** | 5.37 / 6.83 ms | 5.09 / 6.83 ms | **1.29 / 1.34 ms** | **4.16× / 5.10× faster** |
+| **AVX2 `String.indexOf` LL / UL / UU (`JDK-8320448`, len ~4.4 KB)** | 420.0 / 830.1 / 826.1 ns | 419.7 / 825.2 / 825.1 ns | **135.3 / 266.7 / 262.3 ns** | **3.10× – 3.15× faster** |
+| **`arrays_hashcode` 8–31 SIMD: `byte[8]` / `[16]` / `[24]` / `[31]`** | 4.52 / 7.79 / 11.70 / 15.13 ns | 4.54 / 7.72 / 11.69 / 15.32 ns | **3.05 / 3.23 / 4.99 / 7.04 ns** | **1.48× – 2.41× faster** |
+| **C2 `MergeStores` Big-Endian `putLongBE` (`bswap` 8B store merge)** | 3.34 GB/s | 3.34 GB/s | **4.70 GB/s** | **+40.7% faster BE writes** |
+| **C2 `Reference.clear` WeakRef (cleared / live) / PhantomRef (`JDK-8329597`)** | 15.08 / 17.77 / 15.38 ns | 17.34 / 17.66 / 17.09 ns | **0.49 / 1.72 / 0.71 ns** | **10.3× – 30.8× faster** |
+| **Hashed Secondary Supers 1T / 8T (Tiered, `isInstance` 64 ifaces, `JDK-8331341`)** | 27.89 / 8.48 ns | 27.94 / 8.53 ns | **11.22 / 2.68 ns (373M/s)** | **2.49× (1T) / 3.16× (8T)** |
+| **Hashed Secondary Supers 8T (Pure C1 `-XX:TieredStopAtLevel=1`)** | 8.06 ns | 7.96 ns | **2.51 ns (399M/s)** | **3.21× faster in C1** |
+| **`Unsafe.setMemory` Heap 64B / Heap 4KB / Off-Heap 4KB (`JDK-8329331`)** | 11.75 / 53.85 / 54.27 ns | 10.61 / 53.94 / 52.32 ns | **3.13 / 40.47 / 40.22 ns** | **3.75× (64B) / 1.35× (4KB, 102 GB/s)** |
+| **C1 / Tiered `Object.clone` `byte[64]` (`JDK-8302850` + COH alignment fix)** | 88.08 / 44.91 ns | 89.90 / 46.90 ns | **38.88 / 18.85 ns** | **2.27× (C1) / 2.38× (Tiered)** |
+| **VEX-256 `VPCLMULQDQ` CRC32 (`-XX:UseAVX=2`, 256B / 4KB / 64KB / 256KB)** | 9.20 / 12.56 / 13.52 / 13.60 GB/s | 9.17 / 12.60 / 13.53 / 13.60 GB/s | **16.01 / 23.76 / 27.26 / 27.25 GB/s** | **1.74× – 2.02× (AVX2-only CPUs)** |
+| **AVX-512 `VPCLMULQDQ` CRC32 / CRC32C (default Zen 4, 256 KB)** | 52.63 / 52.31 GB/s | 52.10 / 52.46 GB/s | **51.97 / 52.20 GB/s** | **Full 52 GB/s preserved** |
+| **Polymorphic C2 `instanceof` / `checkcast` (3-way multi-iface, `UsePolymorphicSubtypeCheck`)** | 2.779 / 3.502 ns | 2.820 / 3.500 ns | **2.183 / 1.310 ns** | **1.27× / 2.67× faster vs Temurin (3.14× vs poly-off)** |
+
+> **Windows 11 x64 Native Verification (29/29 Tests PASS):** On native Windows 11 x64 (AVX2 CPU with VEX-256 `VPCLMULQDQ`), Stratum VM delivers **`30.95 / 32.76 GB/s`** at 4 KB and **`36.45 / 36.28 GB/s`** at 16 KB for CRC32 / CRC32C with zero Win64 ABI XMM register corruption across 8 threads, **`2.39 ns/op`** C2 exception pruning + EA, **`2.38 ns/op`** 8T hashed secondary supers, **`39.68 ns/op` (`103.2 GB/s`)** off-heap 4 KB `Unsafe.setMemory`, **`0.41–0.65 ns/op`** `Reference.clear`, `0` `VM_ICBufferFull` safepoints, and full 64-bit Windows CDS archived heap (`JDK-8338011`).
+
+### 15.2 Tier D3-A G1 Stress (`#22`), Tier D3-B GenZGC Stress (`#23`) & 8T `HighLoadStressBench` (GCP Zen 4)
+
+| Workload (GCP Zen 4, 8 vCPUs) | Temurin `21.0.13.1` | Stratum `v0.3.0` | **Stratum Tier D3 (G1 / G1+COH / GenZGC / GenShen+COH)** | Improvement |
+| :--- | ---: | ---: | ---: | ---: |
+| **`TierD3AG1Test` G1 Young Pauses (`-Xmx512m`)** | 96 pauses, max `17.19 ms`, sum `609.58 ms` | 90 pauses, max `16.91 ms`, sum `572.80 ms` | **87 pauses, max `14.52 ms`, sum `536.07 ms`** | **-15.6% max / -12.1% sum STW** |
+| **`TierD3AG1Test` Pinned Zlib Round-Trips (w/ 8 Full GCs)** | 34,526 | 43,081 | **58,394** | **+69.1% vs Temurin / +35.5% vs `v0.3.0`** |
+| **`TierD3BZgcTest` Tight-Heap GenZGC (`-Xmx512m`, 3.66 GB churn)** | 3,052 ms (1 ms minor pause) | 3,079 ms (1 ms minor pause) | **3,053 ms (`0 ms` total pause w/ COH)** | **Zero faults, zero stalls across COH** |
+| **`HighLoadStressBench` 8T Anvil 32KB Round-Trip** | 48.0 MB/s | 327.3 MB/s | **325.2 (G1) / 322.9 (GenZGC+COH) MB/s** | **6.78× vs Temurin** |
+| **`HighLoadStressBench` 8T NBT `writeUTF+readUTF`** | 30.41 M/s | 49.62 (G1) / 43.06 (GenShen+COH) M/s | **56.45 (GenZGC+COH) / 56.03 (G1+COH) M/s** | **1.86× vs Temurin / +18.4% vs `v0.3.0` COH** |
+| **`HighLoadStressBench` 8T MC Tick Sim (`Poly+RAM+atan2`)** | 190.38 Mops/s (`64 B/op`) | 294.85 Mops/s (`24 B/op`) | **296.21 Mops/s (`24 B/op`, G1+COH)** | **1.56× vs Temurin, -62.5% allocs** |
+| **`HighLoadStressBench` 8T `RecursiveLock(d=8)+idHash`** | 16.15 Mops/s | 20.91 (G1) / 28.91 (GenShen+COH) Mops/s | **24.79 (G1) / 33.65 (GenShen+COH) Mops/s** | **2.08× vs Temurin / +16–19% vs `v0.3.0`** |
+| **`HighLoadStressBench` 8T `DirectByteBuffer` Churn** | 202.2 K/s (G1) / 163.1 K/s (GenZGC) | 479.4 K/s (G1) | **547.4 K/s (GenZGC) / 521.5 K/s (G1+COH)** | **3.36× (GenZGC) / 2.58× (G1)** |
+
+### 15.3 Real PaperMC 1.21.4 Heavy 1,024-Chunk Server (`8G` Heap, GCP Zen 4 `c3d-standard-8`)
+
+Identical deterministic world (1,024 force-loaded chunks, 200 armor stands, 120 AI villagers, `randomTickSpeed=60`, tick datapack) with `-XX:+PrintCodeCache`, `-Xlog:gc=info,gc+phases=info`, and **`-Xlog:safepoint=info`** auditing total STW safepoints and `VM_ICBufferFull` safepoints:
+
+| Configuration | Boot (`Done`) | `save-all flush` | nmethod CodeCache | 5s Avg / 10s Steady MSPT | STW GC Pauses (Avg / Max / Sum) | Total Safepoints (`ICBufferFull`) | Final Heap |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | 8.31 s (7.66 s) | 1.50 s | 65,687 KB | 7.69 ms (`6.1/5.3/10.0`) | 25 (`22.66` / `188.94` / `566.57 ms`) | 121 (**52 `ICBufferFull`**) | 1,064 MB |
+| **Stratum `v0.3.0` G1GC** | 8.43 s (7.42 s) | 1.07 s | 78,754 KB | 7.18 ms (`5.9/5.0/11.4`) | 21 (`9.07` / `38.96` / `190.53 ms`) | 78 (`0`) | 472 MB |
+| **Stratum Tier D3 G1GC** | **8.19 s (7.17 s)** | **0.99 s (-34.0%)** | **55,036 KB (-30.1%)** | **7.33 ms (`6.0/5.1/9.1`)** | **21 (`9.02` / `39.38` / `189.49 ms`, -66.6%)** | **35 (`0`, -71.1%)** | **468 MB (-56%)** |
+| **Stratum `v0.3.0` G1GC + COH** | 8.39 s (7.32 s) | 1.17 s | 79,751 KB | 7.40 ms (`5.8/4.9/7.3`) | 15 (`13.23` / `58.84` / `198.43 ms`) | 58 (`0`) | 487 MB |
+| **Stratum Tier D3 G1GC + COH** | **8.06 s (7.02 s)** | **0.99 s (-34.0%)** | **54,433 KB (-31.7%)** | **7.26 ms (`5.7/4.9/6.7`)** | **15 (`13.21` / `60.84` / `198.15 ms`, -65.0%)** | **21 (`0`, -82.6%)** | **462 MB (-57%)** |
+| **Temurin 21 GenZGC** | 10.34 s (7.73 s) | 1.57 s | 63,796 KB | 8.94 ms (`6.5/5.7/8.0`) | 39 (`0.009` / `0.014` / `0.37 ms`) | 120 (**46 `ICBufferFull`**) | 676 MB |
+| **Stratum Tier D3 GenZGC** | 11.10 s (`7.19 s`) | **1.04 s (-33.8%)** | **45,084 KB (-29.3%)** | **8.26 ms (`6.3/5.4/8.1`)** | **42 (`0.008` / `0.025` / `0.35 ms`)** | **49 (`0`, -59.2%)** | **596 MB** |
+| **Stratum Tier D3 GenZGC + COH** | 11.02 s (**`7.10 s`**) | **1.00 s (-36.3%)** | **44,997 KB (-29.5%)** | **7.38 ms (`5.8/5.1/7.2`, -17.4%)** | **39 (`0.008` / `0.015` / `0.31 ms`, -99.95%)** | **46 (`0`, -61.7%)** | **576 MB (-15%)** |
+| **Stratum `v0.3.0` GenShen** | 8.89 s (7.82 s) | 1.15 s | 75,365 KB | 7.28 ms (`5.3/4.6/8.6`) | 36 (`0.098` / `0.721` / `3.53 ms`) | 79 (`0`) | 871 MB |
+| **Stratum Tier D3 GenShen** | **8.36 s (7.33 s)** | 1.37 s | **52,494 KB (-30.3%)** | 7.89 ms (`5.9/5.0/13.8`) | 36 (`0.102` / `1.085` / `3.67 ms`) | **41 (`0`, -48.1%)** | 871 MB |
+| **Stratum `v0.3.0` GenShen + COH** | 9.21 s (8.11 s) | 1.18 s | 76,485 KB | 8.48 ms (`6.1/5.2/8.3`) | 32 (`0.085` / `0.491` / `2.73 ms`) | 75 (`0`) | 767 MB |
+| **Stratum Tier D3 GenShen + COH** | **8.45 s (7.40 s)** | **1.12 s** | **55,061 KB (-28.0%)** | **8.43 ms (`6.1/5.0/45.8`)** | **32 (`0.064` / `0.252` / `2.06 ms`, -99.64%)** | **37 (`0`, -50.7%)** | 783 MB |
+
+> **Key Tier D2-D/E + Tier D3 Real-Server Findings:**
+> - **Total STW Safepoints Cut by 59%–83% (`JDK-8322630` + `JDK-8325872`):** Stock Temurin 21 triggered **46–52 `VM_ICBufferFull` STW safepoints** (120–121 total safepoints) in just 40 seconds of PaperMC 1.21.4 execution. Removing `ICStubs`/`InlineCacheBuffer` eliminates **100% of `VM_ICBufferFull` pauses (`0`)**, cutting total safepoints from `121` down to **`21` (`G1+COH`, -82.6%)** and **`35` (`G1`, -71.1%)** — even cutting `v0.3.0`'s safepoint count in half (`78 → 35` G1, `75 → 37` GenShen+COH)!
+> - **G1GC Shared Young CardSet & Parallel Merge Log Buffers (`#22`):** PaperMC G1 `Merge Heap Roots` average drops **-26.5% vs Temurin / -30.1% vs `v0.3.0`** (`0.117 / 0.123 → 0.086 ms`), `G1+COH` achieves the **fastest overall server boot (`8.06 s` / `7.02 s` Done)**, **`0.99 s` `save-all flush` (-34.0%)**, **`5.7 / 4.9 / 6.7 ms` steady MSPT**, **`54.4 MB` CodeCache (-31.7% vs `v0.3.0`)**, and **`462 MB` final heap (-56.6% vs Temurin)**.
+> - **GenZGC + Compact Object Headers Breakout (`#23` + JEP 450):** `Tier D3 GenZGC+COH` slashes PaperMC 5s MSPT by **-17.4% vs Temurin GenZGC** (`8.94 → 7.38 ms`, steady `5.8/5.1/7.2 ms`), trims CodeCache by **-29.5%** (`63.8 → 45.0 MB`), cuts `save-all flush` by **-36.3%** (`1.57 → 1.00 s`), and holds total STW GC time to **`0.31 ms` (`8 µs` avg, `15 µs` max — -99.95% vs Temurin G1)** with `0` `ICBufferFull` safepoints!
+> - **AMD Zen 4 AVX-512 `Arrays.sort` Register-to-Register Fix Pays Off (`#20`):** Enabling AMD Zen 4 in `libsimdsort` and replacing microcoded memory-destination `_mm512_mask_compressstoreu_*` with register-to-register `_mm512_maskz_compress_*` + masked stores delivers **`6.78×` faster `int[100k]` sorting (`5.63 → 0.83 ms`)**, **`4.16×` faster `long[100k]`**, and **`5.10×` faster `double[100k]`** on GCP Zen 4!
