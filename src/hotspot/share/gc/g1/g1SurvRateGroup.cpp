@@ -30,6 +30,8 @@
 #include "logging/log.hpp"
 #include "memory/allocation.hpp"
 
+constexpr double G1SurvRateGroup::InitialSurvivorRate;
+
 G1SurvRateGroup::G1SurvRateGroup() :
   _stats_arrays_length(0),
   _accum_surv_rate_pred(nullptr),
@@ -57,10 +59,6 @@ void G1SurvRateGroup::reset() {
 
   // Seed initial _surv_rate_pred and _accum_surv_rate_pred values
   guarantee(_stats_arrays_length == 1, "invariant" );
-  guarantee(_surv_rate_predictors[0] != nullptr, "invariant" );
-  const double initial_surv_rate = 0.4;
-  _surv_rate_predictors[0]->add(initial_surv_rate);
-  _last_pred = _accum_surv_rate_pred[0] = initial_surv_rate;
 
   _num_added_regions = 0;
 }
@@ -75,8 +73,12 @@ void G1SurvRateGroup::stop_adding_regions() {
     _surv_rate_predictors = REALLOC_C_HEAP_ARRAY(TruncatedSeq*, _surv_rate_predictors, _num_added_regions, mtGC);
 
     for (size_t i = _stats_arrays_length; i < _num_added_regions; ++i) {
+      // Initialize predictors and accumulated survivor rate predictions.
       _surv_rate_predictors[i] = new TruncatedSeq(10);
+      _surv_rate_predictors[i]->add(InitialSurvivorRate);
+      _accum_surv_rate_pred[i] = ((i == 0) ? 0.0 : _accum_surv_rate_pred[i-1]) + InitialSurvivorRate;
     }
+    _last_pred = InitialSurvivorRate;
 
     _stats_arrays_length = _num_added_regions;
   }
@@ -95,6 +97,20 @@ void G1SurvRateGroup::all_surviving_words_recorded(const G1Predictions& predicto
     fill_in_last_surv_rates();
   }
   finalize_predictions(predictor);
+}
+
+double G1SurvRateGroup::accum_surv_rate_pred(int age) const {
+  assert(_stats_arrays_length > 0, "invariant");
+  assert(is_valid_age_index(age), "must be");
+  double result;
+  if ((size_t)age < _stats_arrays_length) {
+    result = _accum_surv_rate_pred[age];
+  } else {
+    double diff = (double)(age - _stats_arrays_length + 1);
+    result = _accum_surv_rate_pred[_stats_arrays_length - 1] + diff * _last_pred;
+  }
+  assert(result <= (age + 1.0), "Accumulated survivor rate %.2f must be smaller than age+1 %d", result, age + 1);
+  return result;
 }
 
 void G1SurvRateGroup::fill_in_last_surv_rates() {

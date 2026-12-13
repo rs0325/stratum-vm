@@ -50,6 +50,10 @@
 // index 0 contains the rate information for the region retired most recently.
 class G1SurvRateGroup : public CHeapObj<mtGC> {
   size_t  _stats_arrays_length;
+
+  // The initial survivor rate for predictors. Somewhat random value.
+  static constexpr double InitialSurvivorRate = 0.4;
+
   double* _accum_surv_rate_pred;
   double  _last_pred;
   TruncatedSeq** _surv_rate_predictors;
@@ -70,16 +74,7 @@ public:
   void record_surviving_words(int age_in_group, size_t surv_words);
   void all_surviving_words_recorded(const G1Predictions& predictor, bool update_predictors);
 
-  double accum_surv_rate_pred(int age) const {
-    assert(_stats_arrays_length > 0, "invariant" );
-    assert(is_valid_age_index(age), "must be");
-    if ((size_t)age < _stats_arrays_length)
-      return _accum_surv_rate_pred[age];
-    else {
-      double diff = (double)(age - _stats_arrays_length + 1);
-      return _accum_surv_rate_pred[_stats_arrays_length - 1] + diff * _last_pred;
-    }
-  }
+  double accum_surv_rate_pred(int age) const;
 
   double surv_rate_pred(G1Predictions const& predictor, int age) const {
     assert(is_valid_age_index(age), "must be");

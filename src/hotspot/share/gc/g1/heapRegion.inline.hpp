@@ -34,6 +34,7 @@
 #include "gc/g1/g1MonotonicArena.inline.hpp"
 #include "gc/g1/g1Policy.hpp"
 #include "gc/g1/g1Predictions.hpp"
+#include "gc/g1/heapRegionRemSet.hpp"
 #include "oops/oop.inline.hpp"
 #include "runtime/atomic.hpp"
 #include "runtime/init.hpp"
@@ -572,6 +573,14 @@ inline void HeapRegion::add_pinned_object_count(size_t value) {
   assert(value != 0, "wasted effort");
   assert(!is_free(), "trying to pin free region %u, adding %zu", hrm_index(), value);
   Atomic::add(&_pinned_object_count, value, memory_order_relaxed);
+}
+
+inline void HeapRegion::install_group_cardset(G1CardSet* group_cardset) {
+  _rem_set->install_group_cardset(group_cardset);
+}
+
+inline void HeapRegion::uninstall_group_cardset() {
+  _rem_set->uninstall_group_cardset();
 }
 
 #endif // SHARE_GC_G1_HEAPREGION_INLINE_HPP

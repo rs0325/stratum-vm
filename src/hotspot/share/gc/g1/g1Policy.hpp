@@ -135,12 +135,12 @@ public:
 
   double predict_base_time_ms(size_t pending_cards) const;
 
-private:
   // Base time contains handling remembered sets and constant other time of the
   // whole young gen, refinement buffers, and copying survivors.
   // Basically everything but copying eden regions.
   double predict_base_time_ms(size_t pending_cards, size_t rs_length) const;
 
+private:
   // Copy time for a region is copying live data.
   double predict_region_copy_time_ms(HeapRegion* hr, bool for_young_only_phase) const;
   // Merge-scan time for a region is handling remembered sets of that region (as a single unit).
