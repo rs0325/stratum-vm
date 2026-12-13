@@ -32,6 +32,7 @@
 #include "memory/allocation.inline.hpp"
 #include "memory/resourceArea.hpp"
 #include "opto/phasetype.hpp"
+#include "opto/traceMergeStoresTag.hpp"
 #include "runtime/globals_extension.hpp"
 
 CompilerDirectives::CompilerDirectives() : _next(nullptr), _match(nullptr), _ref_count(0) {
@@ -278,7 +279,10 @@ void DirectiveSet::init_control_intrinsic() {
   }
 }
 
-DirectiveSet::DirectiveSet(CompilerDirectives* d) :_inlinematchers(nullptr), _directive(d) {
+DirectiveSet::DirectiveSet(CompilerDirectives* d) :
+  _inlinematchers(nullptr),
+  _directive(d),
+  _trace_merge_stores_tags(TraceMergeStores::TAG_NUM, mtCompiler) {
 #define init_defaults_definition(name, type, dvalue, compiler) this->name##Option = dvalue;
   _ideal_phase_name_mask = 0;
   compilerdirectives_common_flags(init_defaults_definition)
@@ -403,6 +407,16 @@ DirectiveSet* DirectiveSet::compilecommand_compatibility_init(const methodHandle
     // Parse PrintIdealPhaseName and create an efficient lookup mask
 #ifndef PRODUCT
 #ifdef COMPILER2
+    if (!_modified[TraceMergeStoresIndex]) {
+      // Parse ccstr and create mask
+      ccstrlist option;
+      if (CompilerOracle::has_option_value(method, CompileCommand::TraceMergeStores, option)) {
+        TraceMergeStores::TagValidator validator(option, false);
+        if (validator.is_valid()) {
+          set.cloned()->set_trace_merge_stores_tags(validator.tags());
+        }
+      }
+    }
     if (!_modified[PrintIdealPhaseIndex]) {
       // Parse ccstr and create mask
       ccstrlist option;
@@ -583,6 +597,7 @@ DirectiveSet* DirectiveSet::clone(DirectiveSet const* src) {
 
   set->_intrinsic_control_words = src->_intrinsic_control_words;
   set->_ideal_phase_name_mask = src->_ideal_phase_name_mask;
+  set->set_trace_merge_stores_tags(src->_trace_merge_stores_tags);
   return set;
 }
 

@@ -227,7 +227,10 @@ define_pd_global(intx, InitArrayShortSize, 8*BytesPerLong);
                                                                             \
   product(bool, IntelJccErratumMitigation, true, DIAGNOSTIC,                \
              "Turn off JVM mitigations related to Intel micro code "        \
-             "mitigations for the Intel JCC erratum")
+             "mitigations for the Intel JCC erratum")                       \
+                                                                            \
+  product(bool, UseAVX2StringIndexOf, true, DIAGNOSTIC,                     \
+             "Use AVX2 accelerated String.indexOf stubs on x86_64")
 
 // end of ARCH_FLAGS
 

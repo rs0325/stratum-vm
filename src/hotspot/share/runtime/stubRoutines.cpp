@@ -160,6 +160,8 @@ address StubRoutines::_sha3_implCompressMB   = nullptr;
 address StubRoutines::_updateBytesCRC32 = nullptr;
 address StubRoutines::_crc_table_adr =    nullptr;
 
+address StubRoutines::_string_indexof_array[4]   =    { nullptr };
+
 address StubRoutines::_crc32c_table_addr = nullptr;
 address StubRoutines::_updateBytesCRC32C = nullptr;
 address StubRoutines::_updateBytesAdler32 = nullptr;
@@ -191,6 +193,9 @@ address StubRoutines::_hf2f = nullptr;
 
 address StubRoutines::_vector_f_math[VectorSupport::NUM_VEC_SIZES][VectorSupport::NUM_SVML_OP] = {{nullptr}, {nullptr}};
 address StubRoutines::_vector_d_math[VectorSupport::NUM_VEC_SIZES][VectorSupport::NUM_SVML_OP] = {{nullptr}, {nullptr}};
+
+address StubRoutines::_array_sort = nullptr;
+address StubRoutines::_array_partition = nullptr;
 
 address StubRoutines::_cont_thaw          = nullptr;
 address StubRoutines::_cont_returnBarrier = nullptr;

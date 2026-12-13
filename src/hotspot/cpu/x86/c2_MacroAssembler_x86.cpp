@@ -3552,16 +3552,15 @@ void C2_MacroAssembler::arrays_hashcode_elload(Register dst, Address src, BasicT
   }
 }
 
-void C2_MacroAssembler::arrays_hashcode_elvload(XMMRegister dst, Address src, BasicType eltype) {
-  load_vector(dst, src, arrays_hashcode_elsize(eltype) * 8);
+void C2_MacroAssembler::arrays_hashcode_elvload(XMMRegister dst, Address src, BasicType eltype, int num_elems) {
+  load_vector(dst, src, arrays_hashcode_elsize(eltype) * num_elems);
 }
 
-void C2_MacroAssembler::arrays_hashcode_elvload(XMMRegister dst, AddressLiteral src, BasicType eltype) {
-  load_vector(dst, src, arrays_hashcode_elsize(eltype) * 8);
+void C2_MacroAssembler::arrays_hashcode_elvload(XMMRegister dst, AddressLiteral src, BasicType eltype, int num_elems) {
+  load_vector(dst, src, arrays_hashcode_elsize(eltype) * num_elems);
 }
 
-void C2_MacroAssembler::arrays_hashcode_elvcast(XMMRegister dst, BasicType eltype) {
-  const int vlen = Assembler::AVX_256bit;
+void C2_MacroAssembler::arrays_hashcode_elvcast(XMMRegister dst, BasicType eltype, int vlen) {
   switch (eltype) {
   case T_BOOLEAN: vector_unsigned_cast(dst, dst, vlen, T_BYTE, T_INT);  break;
   case T_BYTE:      vector_signed_cast(dst, dst, vlen, T_BYTE, T_INT);  break;
@@ -3586,9 +3585,9 @@ void C2_MacroAssembler::arrays_hashcode(Register ary1, Register cnt1, Register r
   assert_different_registers(ary1, cnt1, result, index, tmp2, tmp3);
   assert_different_registers(vnext, vcoef0, vcoef1, vcoef2, vcoef3, vresult0, vresult1, vresult2, vresult3, vtmp0, vtmp1, vtmp2, vtmp3);
 
-  Label SHORT_UNROLLED_BEGIN, SHORT_UNROLLED_LOOP_BEGIN,
+  Label VECTOR_16_CHECK, VECTOR_8_CHECK,
+        SHORT_UNROLLED_BEGIN, SHORT_UNROLLED_LOOP_BEGIN,
         SHORT_UNROLLED_LOOP_EXIT,
-        UNROLLED_SCALAR_LOOP_BEGIN, UNROLLED_SCALAR_SKIP, UNROLLED_SCALAR_RESUME,
         UNROLLED_VECTOR_LOOP_BEGIN,
         END;
   switch (eltype) {
@@ -3600,7 +3599,7 @@ void C2_MacroAssembler::arrays_hashcode(Register ary1, Register cnt1, Register r
   default:        BLOCK_COMMENT("arrays_hashcode {");                break;
   }
 
-  // For "renaming" for readibility of the code
+  // For "renaming" for readability of the code
   const XMMRegister vcoef[] = { vcoef0, vcoef1, vcoef2, vcoef3 },
                     vresult[] = { vresult0, vresult1, vresult2, vresult3 },
                     vtmp[] = { vtmp0, vtmp1, vtmp2, vtmp3 };
@@ -3608,17 +3607,20 @@ void C2_MacroAssembler::arrays_hashcode(Register ary1, Register cnt1, Register r
   const int elsize = arrays_hashcode_elsize(eltype);
 
   /*
-    if (cnt1 >= 2) {
-      if (cnt1 >= 32) {
-        UNROLLED VECTOR LOOP
-      }
-      UNROLLED SCALAR LOOP
+    if (cnt1 >= 32) {
+      UNROLLED 32-ELEMENT AVX2 VECTOR LOOP
     }
-    SINGLE SCALAR
+    if (cnt1 >= 16) {
+      16-ELEMENT AVX-512 / AVX2 VECTOR BLOCK
+    }
+    if (cnt1 >= 8) {
+      8-ELEMENT AVX2 VECTOR BLOCK
+    }
+    UNROLLED 2-ELEMENT SCALAR LOOP + SINGLE SCALAR TAIL
    */
 
   cmpl(cnt1, 32);
-  jcc(Assembler::less, SHORT_UNROLLED_BEGIN);
+  jcc(Assembler::less, VECTOR_16_CHECK);
 
   // cnt1 >= 32 && generate_vectorized_loop
   xorl(index, index);
@@ -3671,13 +3673,64 @@ void C2_MacroAssembler::arrays_hashcode(Register ary1, Register cnt1, Register r
     arrays_hashcode_elvload(vcoef[idx], Address(tmp2, 0), T_INT);
     vpmulld(vresult[idx], vresult[idx], vcoef[idx], Assembler::AVX_256bit);
   }
-  // result += vresult.reduceLanes(ADD);
-  for (int idx = 0; idx < 4; idx++) {
-    reduceI(Op_AddReductionVI, 256/(sizeof(jint) * 8), result, result, vresult[idx], vtmp[(idx * 2 + 0) % 4], vtmp[(idx * 2 + 1) % 4]);
+  // Sum all 4 vector accumulators into vresult[0] and perform a single horizontal reduction
+  vpaddd(vresult[0], vresult[0], vresult[1], Assembler::AVX_256bit);
+  vpaddd(vresult[2], vresult[2], vresult[3], Assembler::AVX_256bit);
+  vpaddd(vresult[0], vresult[0], vresult[2], Assembler::AVX_256bit);
+  reduceI(Op_AddReductionVI, 8, result, result, vresult[0], vtmp[0], vtmp[1]);
+
+  // 16-element SIMD block (handles 16..31 directly and 32+ remainders)
+  bind(VECTOR_16_CHECK);
+  cmpl(cnt1, 16);
+  jcc(Assembler::less, VECTOR_8_CHECK);
+
+  // powers_of_31[16] = 31^16, powers_of_31[17..32] = 31^15..31^0
+  lea(tmp2, ExternalAddress(StubRoutines::x86::arrays_hashcode_powers_of_31() + (16 * sizeof(jint))));
+  movl(tmp3, Address(tmp2, 0));
+  imull(result, tmp3);
+
+#ifdef _LP64
+  if (UseAVX > 2 && MaxVectorSize >= 64 && AVX3Threshold == 0 && VM_Version::supports_evex()) {
+    arrays_hashcode_elvload(vtmp[0], Address(ary1, 0), eltype, 16);
+    arrays_hashcode_elvcast(vtmp[0], eltype, Assembler::AVX_512bit);
+    arrays_hashcode_elvload(vcoef[0], Address(tmp2, 1 * sizeof(jint)), T_INT, 16);
+    vpmulld(vresult[0], vtmp[0], vcoef[0], Assembler::AVX_512bit);
+    reduceI(Op_AddReductionVI, 16, result, result, vresult[0], vtmp[1], vtmp[2]);
+  } else
+#endif
+  {
+    arrays_hashcode_elvload(vtmp[0], Address(ary1, 0), eltype);
+    arrays_hashcode_elvload(vtmp[1], Address(ary1, 8 * elsize), eltype);
+    arrays_hashcode_elvcast(vtmp[0], eltype);
+    arrays_hashcode_elvcast(vtmp[1], eltype);
+    arrays_hashcode_elvload(vcoef[0], Address(tmp2, 1 * sizeof(jint)), T_INT);
+    arrays_hashcode_elvload(vcoef[1], Address(tmp2, 9 * sizeof(jint)), T_INT);
+    vpmulld(vresult[0], vtmp[0], vcoef[0], Assembler::AVX_256bit);
+    vpmulld(vresult[1], vtmp[1], vcoef[1], Assembler::AVX_256bit);
+    vpaddd(vresult[0], vresult[0], vresult[1], Assembler::AVX_256bit);
+    reduceI(Op_AddReductionVI, 8, result, result, vresult[0], vtmp[2], vtmp[3]);
   }
+  addptr(ary1, 16 * elsize);
+  subl(cnt1, 16);
 
-  // } else if (cnt1 < 32) {
+  // 8-element AVX2 SIMD block (handles 8..15 directly and 24..31 / 32+ remainders)
+  bind(VECTOR_8_CHECK);
+  cmpl(cnt1, 8);
+  jcc(Assembler::less, SHORT_UNROLLED_BEGIN);
 
+  // powers_of_31[24] = 31^8, powers_of_31[25..32] = 31^7..31^0
+  lea(tmp2, ExternalAddress(StubRoutines::x86::arrays_hashcode_powers_of_31() + (24 * sizeof(jint))));
+  movl(tmp3, Address(tmp2, 0));
+  imull(result, tmp3);
+  arrays_hashcode_elvload(vtmp[0], Address(ary1, 0), eltype);
+  arrays_hashcode_elvcast(vtmp[0], eltype);
+  arrays_hashcode_elvload(vcoef[0], Address(tmp2, 1 * sizeof(jint)), T_INT);
+  vpmulld(vresult[0], vtmp[0], vcoef[0], Assembler::AVX_256bit);
+  reduceI(Op_AddReductionVI, 8, result, result, vresult[0], vtmp[1], vtmp[2]);
+  addptr(ary1, 8 * elsize);
+  subl(cnt1, 8);
+
+  // Remaining 0..7 elements handled by 2-way unrolled scalar loop
   bind(SHORT_UNROLLED_BEGIN);
   // int i = 1;
   movl(index, 1);
@@ -4386,12 +4439,20 @@ void C2_MacroAssembler::count_positives(Register ary1, Register len,
 // Compare char[] or byte[] arrays aligned to 4 bytes or substrings.
 void C2_MacroAssembler::arrays_equals(bool is_array_equ, Register ary1, Register ary2,
                                       Register limit, Register result, Register chr,
-                                      XMMRegister vec1, XMMRegister vec2, bool is_char, KRegister mask) {
+                                      XMMRegister vec1, XMMRegister vec2, bool is_char,
+                                      KRegister mask, bool expand_ary2) {
+  // for expand_ary2, limit is the (smaller) size of the second array.
   ShortBranchVerifier sbv(this);
   Label TRUE_LABEL, FALSE_LABEL, DONE, COMPARE_VECTORS, COMPARE_CHAR, COMPARE_BYTE;
 
+  assert((!expand_ary2) || ((expand_ary2) && (UseAVX >= 2)),
+         "Expansion only implemented for AVX2+");
+
   int length_offset  = arrayOopDesc::length_offset_in_bytes();
   int base_offset    = arrayOopDesc::base_offset_in_bytes(is_char ? T_CHAR : T_BYTE);
+
+  Address::ScaleFactor scaleFactor = expand_ary2 ? Address::times_2 : Address::times_1;
+  int scaleIncr = expand_ary2 ? 8 : 16;
 
   if (is_array_equ) {
     // Check the input args
@@ -4428,19 +4489,25 @@ void C2_MacroAssembler::arrays_equals(bool is_array_equ, Register ary1, Register
 
   if (UseAVX >= 2) {
     // With AVX2, use 32-byte vector compare
-    Label COMPARE_WIDE_VECTORS, COMPARE_TAIL;
+    Label COMPARE_WIDE_VECTORS, COMPARE_WIDE_VECTORS_16, COMPARE_TAIL, COMPARE_TAIL_16;
 
     // Compare 32-byte vectors
-    andl(result, 0x0000001f);  //   tail count (in bytes)
-    andl(limit, 0xffffffe0);   // vector count (in bytes)
-    jcc(Assembler::zero, COMPARE_TAIL);
+    if (expand_ary2) {
+      andl(result, 0x0000000f);  //   tail count (in bytes)
+      andl(limit, 0xfffffff0);   // vector count (in bytes)
+      jcc(Assembler::zero, COMPARE_TAIL);
+    } else {
+      andl(result, 0x0000001f);  //   tail count (in bytes)
+      andl(limit, 0xffffffe0);   // vector count (in bytes)
+      jcc(Assembler::zero, COMPARE_TAIL_16);
+    }
 
-    lea(ary1, Address(ary1, limit, Address::times_1));
+    lea(ary1, Address(ary1, limit, scaleFactor));
     lea(ary2, Address(ary2, limit, Address::times_1));
     negptr(limit);
 
 #ifdef _LP64
-    if ((AVX3Threshold == 0) && VM_Version::supports_avx512vlbw()) { // trying 64 bytes fast loop
+    if (!expand_ary2 && mask != knoreg && (AVX3Threshold == 0) && VM_Version::supports_avx512vlbw()) { // trying 64 bytes fast loop
       Label COMPARE_WIDE_VECTORS_LOOP_AVX2, COMPARE_WIDE_VECTORS_LOOP_AVX3;
 
       cmpl(limit, -64);
@@ -4478,25 +4545,59 @@ void C2_MacroAssembler::arrays_equals(bool is_array_equ, Register ary1, Register
     }//if (VM_Version::supports_avx512vlbw())
 #endif //_LP64
     bind(COMPARE_WIDE_VECTORS);
-    vmovdqu(vec1, Address(ary1, limit, Address::times_1));
-    vmovdqu(vec2, Address(ary2, limit, Address::times_1));
+    vmovdqu(vec1, Address(ary1, limit, scaleFactor));
+    if (expand_ary2) {
+      vpmovzxbw(vec2, Address(ary2, limit, Address::times_1), Assembler::AVX_256bit);
+    } else {
+      vmovdqu(vec2, Address(ary2, limit, Address::times_1));
+    }
     vpxor(vec1, vec2);
 
     vptest(vec1, vec1);
     jcc(Assembler::notZero, FALSE_LABEL);
-    addptr(limit, 32);
+    addptr(limit, scaleIncr * 2);
     jcc(Assembler::notZero, COMPARE_WIDE_VECTORS);
 
     testl(result, result);
     jcc(Assembler::zero, TRUE_LABEL);
 
-    vmovdqu(vec1, Address(ary1, result, Address::times_1, -32));
-    vmovdqu(vec2, Address(ary2, result, Address::times_1, -32));
+    vmovdqu(vec1, Address(ary1, result, scaleFactor, -32));
+    if (expand_ary2) {
+      vpmovzxbw(vec2, Address(ary2, result, Address::times_1, -16), Assembler::AVX_256bit);
+    } else {
+      vmovdqu(vec2, Address(ary2, result, Address::times_1, -32));
+    }
     vpxor(vec1, vec2);
 
     vptest(vec1, vec1);
-    jccb(Assembler::notZero, FALSE_LABEL);
-    jmpb(TRUE_LABEL);
+    jcc(Assembler::notZero, FALSE_LABEL);
+    jmp(TRUE_LABEL);
+
+    bind(COMPARE_TAIL_16); // limit is zero
+    movl(limit, result);
+
+    // Compare 16-byte chunks
+    andl(result, 0x0000000f);  //   tail count (in bytes)
+    andl(limit, 0xfffffff0);   // vector count (in bytes)
+    jcc(Assembler::zero, COMPARE_TAIL);
+
+    lea(ary1, Address(ary1, limit, scaleFactor));
+    lea(ary2, Address(ary2, limit, Address::times_1));
+    negptr(limit);
+
+    bind(COMPARE_WIDE_VECTORS_16);
+    movdqu(vec1, Address(ary1, limit, scaleFactor));
+    if (expand_ary2) {
+      vpmovzxbw(vec2, Address(ary2, limit, Address::times_1), Assembler::AVX_128bit);
+    } else {
+      movdqu(vec2, Address(ary2, limit, Address::times_1));
+    }
+    pxor(vec1, vec2);
+
+    ptest(vec1, vec1);
+    jcc(Assembler::notZero, FALSE_LABEL);
+    addptr(limit, scaleIncr);
+    jcc(Assembler::notZero, COMPARE_WIDE_VECTORS_16);
 
     bind(COMPARE_TAIL); // limit is zero
     movl(limit, result);
@@ -4541,19 +4642,35 @@ void C2_MacroAssembler::arrays_equals(bool is_array_equ, Register ary1, Register
   }
 
   // Compare 4-byte vectors
-  andl(limit, 0xfffffffc); // vector count (in bytes)
-  jccb(Assembler::zero, COMPARE_CHAR);
+  if (expand_ary2) {
+    testl(result, result);
+    jcc(Assembler::zero, TRUE_LABEL);
+  } else {
+    andl(limit, 0xfffffffc); // vector count (in bytes)
+    jccb(Assembler::zero, COMPARE_CHAR);
+  }
 
-  lea(ary1, Address(ary1, limit, Address::times_1));
+  lea(ary1, Address(ary1, limit, scaleFactor));
   lea(ary2, Address(ary2, limit, Address::times_1));
   negptr(limit);
 
   bind(COMPARE_VECTORS);
-  movl(chr, Address(ary1, limit, Address::times_1));
-  cmpl(chr, Address(ary2, limit, Address::times_1));
-  jccb(Assembler::notEqual, FALSE_LABEL);
-  addptr(limit, 4);
-  jcc(Assembler::notZero, COMPARE_VECTORS);
+  if (expand_ary2) {
+    // There are no "vector" operations for bytes to shorts
+    movzbl(chr, Address(ary2, limit, Address::times_1));
+    movzwl(result, Address(ary1, limit, Address::times_2));
+    cmpl(result, chr);
+    jccb(Assembler::notEqual, FALSE_LABEL);
+    addptr(limit, 1);
+    jcc(Assembler::notZero, COMPARE_VECTORS);
+    jmp(TRUE_LABEL);
+  } else {
+    movl(chr, Address(ary1, limit, Address::times_1));
+    cmpl(chr, Address(ary2, limit, Address::times_1));
+    jccb(Assembler::notEqual, FALSE_LABEL);
+    addptr(limit, 4);
+    jcc(Assembler::notZero, COMPARE_VECTORS);
+  }
 
   // Compare trailing char (final 2 bytes), if any
   bind(COMPARE_CHAR);

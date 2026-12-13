@@ -290,9 +290,9 @@ public:
                        Register result, Register tmp1,
                        XMMRegister vec1, XMMRegister vec2, KRegister mask1 = knoreg, KRegister mask2 = knoreg);
   // Compare char[] or byte[] arrays.
-  void arrays_equals(bool is_array_equ, Register ary1, Register ary2,
-                     Register limit, Register result, Register chr,
-                     XMMRegister vec1, XMMRegister vec2, bool is_char, KRegister mask = knoreg);
+  void arrays_equals(bool is_array_equ, Register ary1, Register ary2, Register limit,
+                     Register result, Register chr, XMMRegister vec1, XMMRegister vec2,
+                     bool is_char, KRegister mask = knoreg, bool expand_ary2 = false);
 
   void arrays_hashcode(Register str1, Register cnt1, Register result,
                        Register tmp1, Register tmp2, Register tmp3, XMMRegister vnext,
@@ -304,9 +304,9 @@ public:
   // helper functions for arrays_hashcode
   int arrays_hashcode_elsize(BasicType eltype);
   void arrays_hashcode_elload(Register dst, Address src, BasicType eltype);
-  void arrays_hashcode_elvload(XMMRegister dst, Address src, BasicType eltype);
-  void arrays_hashcode_elvload(XMMRegister dst, AddressLiteral src, BasicType eltype);
-  void arrays_hashcode_elvcast(XMMRegister dst, BasicType eltype);
+  void arrays_hashcode_elvload(XMMRegister dst, Address src, BasicType eltype, int num_elems = 8);
+  void arrays_hashcode_elvload(XMMRegister dst, AddressLiteral src, BasicType eltype, int num_elems = 8);
+  void arrays_hashcode_elvcast(XMMRegister dst, BasicType eltype, int vlen = Assembler::AVX_256bit);
 
 #ifdef _LP64
   void convertF2I(BasicType dst_bt, BasicType src_bt, Register dst, XMMRegister src);

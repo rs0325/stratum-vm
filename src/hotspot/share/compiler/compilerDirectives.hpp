@@ -31,6 +31,7 @@
 #include "compiler/compiler_globals.hpp"
 #include "compiler/methodMatcher.hpp"
 #include "compiler/compilerOracle.hpp"
+#include "utilities/bitMap.hpp"
 #include "utilities/exceptions.hpp"
 #include "utilities/tribool.hpp"
 
@@ -70,6 +71,7 @@ NOT_PRODUCT(cflags(TraceOptoOutput,     bool, TraceOptoOutput, TraceOptoOutput))
 NOT_PRODUCT(cflags(TraceEscapeAnalysis, bool, false, TraceEscapeAnalysis)) \
 NOT_PRODUCT(cflags(PrintIdeal,          bool, PrintIdeal, PrintIdeal)) \
 NOT_PRODUCT(cflags(PrintIdealPhase,     ccstrlist, "", PrintIdealPhase)) \
+NOT_PRODUCT(cflags(TraceMergeStores,    ccstrlist, "", TraceMergeStores)) \
     cflags(TraceSpilling,           bool, TraceSpilling, TraceSpilling) \
     cflags(Vectorize,               bool, false, Vectorize) \
     cflags(CloneMapDebug,           bool, false, CloneMapDebug) \
@@ -111,6 +113,7 @@ private:
   CompilerDirectives* _directive;
   TriBoolArray<(size_t)vmIntrinsics::number_of_intrinsics(), int> _intrinsic_control_words;
   uint64_t _ideal_phase_name_mask;
+  CHeapBitMap _trace_merge_stores_tags;
 
 public:
   DirectiveSet(CompilerDirectives* directive);
@@ -156,6 +159,12 @@ public:
 
   void set_ideal_phase_mask(uint64_t mask) { _ideal_phase_name_mask = mask; };
   uint64_t ideal_phase_mask() { return _ideal_phase_name_mask; };
+  void set_trace_merge_stores_tags(const CHeapBitMap& tags) {
+    _trace_merge_stores_tags.set_from(tags);
+  };
+  const CHeapBitMap& trace_merge_stores_tags() {
+    return _trace_merge_stores_tags;
+  };
 
   void print_intx(outputStream* st, ccstr n, intx v, bool mod) { if (mod) { st->print("%s:" INTX_FORMAT " ", n, v); } }
   void print_uintx(outputStream* st, ccstr n, intx v, bool mod) { if (mod) { st->print("%s:" UINTX_FORMAT " ", n, v); } }

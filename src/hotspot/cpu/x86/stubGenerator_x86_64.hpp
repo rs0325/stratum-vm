@@ -580,6 +580,10 @@ class StubGenerator: public StubCodeGenerator {
   // Slow path implementation for UseSecondarySupersTable.
   address generate_lookup_secondary_supers_table_slow_path_stub();
 
+#ifdef COMPILER2
+  void generate_string_indexof(address *fnptrs);
+#endif
+
   void create_control_words();
 
   // Initialization
