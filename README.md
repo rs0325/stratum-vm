@@ -26,6 +26,7 @@ Measured on **AMD Ryzen 7 5700X (8C/16T)** across **Windows 11 x64** (vs Eclipse
 | **16T `DirectByteBuffer` Off-Heap Churn** (`@Contended` + lazy `calloc`) | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54× – 4.42× faster** |
 | **144 Hz / 240 Hz `parkNanos` Under CPU Load** (Windows 11) | +8.25 / +11.19 ms avg | **+0.18 / +0.33 ms avg** | **34× – 46× lower frame jitter** |
 | **Isolated GCP Zen 4 Paper 1.21.4 8G Tier D4 (JEP 522, `--lto --pgo`)** | 9.08 mspt / 188.8 ms max GC / 0.119 ms merge / 115 SP | **8.11–8.50 mspt / `36.8–38.3 ms` max GC / `0.036 ms` merge / `19` SP (`+COH`)** | **-80.5% max GC, -70% `Merge Heap Roots`, -83.5% SP, `7.99 s` boot** |
+| **5-Tier Paper 1.21.4 Scaling (`L1` 1k → `L5` 6.4k chunks, 5.7k entities, 1.5k hoppers)** | `459 ms` L3 G1 freeze / `62` L5 ZGC stalls (`13.8 s`) / `6.52 s` L5 save | **`148 ms` L3 G1 (-68%) / `0` GenShen stalls (`0.54 ms` max) / `3.94 s` L5 save** | **-66% to -82% G1 `Merge Roots`, -85.5% ZGC stalls, -40% `save-all`, 0 `ICBufferFull`** |
 | **JEP 522 8T Cross-Region G1 Write Barriers (`Field` / `Array` / `ArrayCopy`)** | 1,744 / 2,006 / 15,742 M/s | **2,758 / 3,360 / 32,648 M/s (COH)** | **+58% / +68% / 2.07× vs Temurin (+40%–73% vs pre-JEP 522)** |
 | **JEP 475 + 522 C2 Compile Speed & Barrier Code Size (`-XX:+CITime`)** | 36.0 KB/s / 69.2 KB (D3) | **61.1 KB/s / 55.7–56.1 KB** | **+69.6% C2 compile speed, -19.0% to -19.4% smaller C2 code** |
 | **JDK 25 G1 Old Shared `G1CardSet` Per-Region RSet RAM (`-Xmx1G`)** | 344 KB steady (347 KB peak) | **1.6 KB steady (20 KB peak, `0 B` free)** | **-94.3% peak / -99.5% steady per-region RSet RAM, -14.3% time** |
@@ -254,5 +255,8 @@ java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoa
 
 # Noise-free isolated Google Cloud benchmarks (ephemeral VM auto-deleted on exit)
 bash scripts/gcp-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --suite all --heaps "4G 8G"
+
+# 5-tier progressive-load PaperMC 1.21.4 scaling benchmark (L1–L5 × 6 JVM/GC configs)
+bash scripts/gcp-paper-scaling-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot
 bash scripts/gcp-lto-pgo-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --paper-heap 8G
 ```

@@ -26,6 +26,7 @@
 | **16 スレッド `DirectByteBuffer` オフヒープ確保**（`@Contended`＋遅延 `calloc`） | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54×〜4.42× 高速化** |
 | **CPU 飽和負荷下 144Hz / 240Hz `parkNanos` ジッタ**（Windows 11） | 平均 +8.25 / +11.19 ms | **平均 +0.18 / +0.33 ms** | **フレーム遅延 34×〜46× 低減** |
 | **GCP 隔離 Zen 4 Paper 1.21.4 8G Tier D4（JEP 522, `--lto --pgo`）** | 9.08 mspt / 最大 GC 188.8 ms / Merge 0.119 ms / SP 115回 | **8.11〜8.50 mspt / 最大 GC `36.8〜38.3 ms` / Merge `0.036 ms` / SP `19`回（`+COH`）** | **最大 GC -80.5%・`Merge Heap Roots` -70%・SP -83.5%・起動 `7.99 s`** |
+| **5 段階 Paper 1.21.4 負荷スケーリング（L1 1k→L5 6.4k チャンク・5.7k エンティティ・1.5k ホッパー）** | L3 G1 最大 `459 ms` / L5 ZGC 停滞 `62回 (13.8s)` / L5 保存 `6.52 s` | **L3 G1 `148 ms (-68%)` / GenShen 停滞 `0回 (最大 0.54 ms)` / L5 保存 `3.94 s`** | **G1 `Merge Roots` -66〜82%・ZGC 停滞 -85.5%・保存 -40%・`ICBufferFull` 0 回** |
 | **JEP 522 8T クロスリージョン G1 書込バリア（`Field` / `Array` / `ArrayCopy`）** | 1,744 / 2,006 / 15,742 M/s | **2,758 / 3,360 / 32,648 M/s（COH）** | **Temurin 比 +58% / +68% / 2.07×（D3 比 +40〜73%）** |
 | **JEP 475 + 522 C2 コンパイル速度＆生成コードサイズ（`-XX:+CITime`）** | 36.0 KB/s / 69.2 KB（D3） | **61.1 KB/s / 55.7〜56.1 KB** | **C2 速度 +69.6%・C2 機械語サイズ -19.0〜-19.4%** |
 | **JDK 25 G1 Old 共有 `G1CardSet` リージョン RSet RAM（`-Xmx1G`）** | 定常 344 KB（ピーク 347 KB） | **定常 1.6 KB（ピーク 20 KB・Free `0 B`）** | **RSet メモリ ピーク -94.3% / 定常 -99.5%・実行 -14.3%** |
@@ -254,5 +255,8 @@ java -Xms2G -Xmx2G -XX:+UseG1GC -XX:StratumProfile=server -cp benchmarks HighLoa
 
 # Google Cloud 使い捨て隔離 VM でのクリーンベンチマーク（完了後に VM を自動削除）
 bash scripts/gcp-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --suite all --heaps "4G 8G"
+
+# 5 段階漸進負荷 PaperMC 1.21.4 スケーリングテスト（L1〜L5 × 6 JVM/GC 構成・計 30 本）
+bash scripts/gcp-paper-scaling-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot
 bash scripts/gcp-lto-pgo-bench.sh --project <YOUR_GCP_PROJECT_ID> --zone asia-east1-a --machine-type c3d-standard-8 --spot --paper-heap 8G
 ```

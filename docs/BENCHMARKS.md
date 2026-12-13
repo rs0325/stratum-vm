@@ -655,3 +655,92 @@ Identical deterministic world (1,024 force-loaded chunks, 200 armor stands, 120 
 > - **Honest Variance Note (`*` on `Tier D4 G1+COH r1`):** In `r1`, concurrent marking happened to complete right before the initial world-load GC at `t=9.23 s`, causing `GC(8) Prepare Mixed` to evacuate `2,565M → 736M` (`121.2 ms`) with a `798 MB` final heap; in `r2`, normal young evacuation at `t=8.93 s` (`2,567M → 395M`, `57.29 ms`) delivered **`0.99 s` `save-all flush` (-39.3%)**, **`8.24 ms` 5s MSPT**, **`186.85 ms` total GC (-66.7%)**, **`0.043 ms` `Merge Heap Roots` (-70.1%)**, and just **`19` total safepoints (`-83.5%` vs Temurin's `115`, `0` `ICBufferFull`)**.
 > - **JDK 25 Shared Old `G1CardSet` Slashes Per-Region RSet RAM (`#27`):** Moving Old-generation collection-set candidates to group-shared `G1CardSet`s and dropping eager per-region allocations for free/non-candidate regions collapses `TierD4BG1CardSetTest` per-region RSet footprint from **`~344 KB` down to `1.6 KB` steady (`20 KB` peak, `-94.3%` to `-99.5%`)**, trimming wall time by **`-14.3%`** while maintaining zero regressions in `GenZGC+COH` (`0.33 ms` total GC, `19 µs` max) and `GenShen+COH` (`3.53 ms` total GC).
 > - **Windows x64 Parity with `simdsort.dll` (`#26`):** Unifying `libsimdsort` under `src/java.base/share/native/libsimdsort/` brings full AVX2 & AVX-512 SIMD `Arrays.sort` / `parallelSort` (**`5.1×–6.6×` `int[100k]`**, **`4.79×` `float[100k]`**, **`2.28×` `parallelSort`**) natively to Windows 11 x64 while preserving Zen 4's `0.84 ms` Linux AVX-512 performance.
+
+---
+
+## 17. Isolated GCP Zen 4: 5-Tier Progressive-Load PaperMC 1.21.4 Server Scaling Benchmark (`L1`–`L5`, Issue `#30`)
+
+To evaluate Stratum VM Tier D4 (`--lto --pgo`) beyond light/moderate tick budgets and expose real GC, cross-region write-barrier, allocation-stall, safepoint, and Anvil chunk-flush behavior up to and far past Minecraft's **50 mspt (20 TPS) cliff**, we ran an automated **30-run (5 load tiers × 6 JVM/GC configurations)** scaling matrix via [scripts/gcp-paper-scaling-bench.sh](../scripts/gcp-paper-scaling-bench.sh) on a fresh ephemeral **`c3d-standard-8` Spot** VM (AMD EPYC 9B14 Zen 4, 8 vCPUs, 31 GiB RAM, Ubuntu 24.04, PaperMC `1.21.4` build `#232`, `8G` heap, `seed=424242`).
+
+### 17.1 Progressive Load Tier Definitions (`L1` Existing Baseline → `L5` Extreme Torture)
+
+Every tier starts from an identical byte-for-byte deterministic world pre-generated with verified chunk & entity counts (`spigot.yml` `max-entity-collisions: 16`, `timeout-time: 600`):
+
+| Tier | Profile | Force-Loaded Chunks | Summoned / Total Verified Entities | Active Hoppers | Moving Minecarts | `randomTickSpeed` & Tick Datapack Load | Uncapped Sprint |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
+| **L1** | **Standard Heavy** *(Existing Sec. 14–16 Baseline)* | 1,024 (`32×32`) | 320 / 772 | 0 | 0 | `rts=60`; 200 ArmorStand `tp` + NBT + 120 Villager particles | 300 ticks |
+| **L2** | **Busy SMP** | 2,304 (`48×48`) | 800 / 1,396 | 256 (128 pairs) | 0 | `rts=120`; +Zombie/Cow water arena collisions + Villager selector scoreboard | 200 ticks |
+| **L3** | **Peak SMP (Near 50 ms Cliff)** | 4,096 (`64×64`) | 1,600 / 2,349 | 512 (256 pairs) | 48 | `rts=240`; +650 Villagers + Zombie proximity scans + powered-rail minecarts | 150 ticks |
+| **L4** | **Overload / Raid Event (>2× Budget)** | 4,096 (`64×64`) | 2,800 / 3,583 | 1,024 (512 pairs) | 96 | `rts=400`; +1,100 Villager NBT writes + Cow selector scans + dense arena | 100 ticks |
+| **L5** | **Extreme Breaking-Point (>4× Budget)** | 6,400 (`80×80`) | 4,500 / 5,706 | 1,536 (768 pairs) | 128 | `rts=600`; +200 persistent water Items + Zombie NBT writes + massive 6,400-chunk flush | 80 ticks |
+
+Each run executes: Boot → 10 s warmup → **28 s sustained real-time `/mspt` + `/tps` window** → **uncapped `/tick sprint`** (100% CPU & GC saturation, zero sleep) → **`save-all flush`** (Anvil `.mca` compression) → `stop`. All 30/30 runs exited cleanly (`rc=0`).
+
+### 17.2 Complete 5-Tier × 6-JVM/GC Results Matrix (`8G` Heap, GCP Zen 4)
+
+#### Tier L1 — Standard Heavy (`1,024` chunks, `772` entities, `0` hoppers — Existing Baseline)
+
+| Configuration | Boot | RT `5s` Avg | RT `10s` (`avg/min/max`) | `1m` TPS | Sprint `300t` (`ms/t`) | `save-all` | STW GC (`n` / Max / Sum) | G1 `Merge Roots` | Safepoints (`IC`) | Final Heap | Stalls |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | 8.40 s | 7.90 ms | `6.9 / 5.7 / 22.9` | 20.0 | 4.79 ms (`208 TPS`) | 1.49 s | 26 / `96.62` / `372.7 ms` | 0.114 ms | 112 (**42**) | 707 MB | 0 |
+| **Temurin 21 GenZGC** | 10.42 s | 9.37 ms | `9.5 / 8.5 / 11.1` | 20.0 | 5.59 ms (`178 TPS`) | 1.46 s | 33 / `0.013` / `0.34 ms` | — | 111 (**39**) | 1,000 MB | 0 |
+| **Stratum G1GC (JEP 522)** | 8.09 s | 7.84 ms | `6.6 / 5.1 / 24.2` | 20.0 | 4.94 ms (`202 TPS`) | 1.18 s | 19 / **`38.74`** / `176.9 ms` | **`0.039 ms`** | 30 (`0`) | 429 MB | 0 |
+| **Stratum G1GC + COH** | **7.70 s** | **7.30 ms** | `6.7 / 5.1 / 28.5` | 20.0 | **4.62 ms (`216 TPS`)** | 1.10 s | **15** / `54.79` / **`172.7 ms`** | **`0.043 ms`** | **22 (`0`, -80%)** | **406 MB** | 0 |
+| **Stratum GenZGC + COH** | 11.34 s | 8.31 ms | `6.6 / 5.8 / 8.8` | 20.0 | 5.61 ms (`178 TPS`) | 1.13 s | 36 / **`0.011`** / **`0.29 ms`** | — | 43 (`0`) | 666 MB | 0 |
+| **Stratum GenShen + COH** | 8.29 s | 7.56 ms | **`6.0 / 5.1 / 7.5`** | 20.0 | 4.85 ms (`206 TPS`) | **1.06 s** | 32 / `0.312` / `2.22 ms` | — | 37 (`0`) | 707 MB | 0 |
+
+#### Tier L2 — Busy SMP (`2,304` chunks, `1,396` entities, `256` active hoppers)
+
+| Configuration | Boot | RT `5s` Avg | RT `10s` (`avg/min/max`) | `1m` TPS | Sprint `200t` (`ms/t`) | `save-all` | STW GC (`n` / Max / Sum) | G1 `Merge Roots` | Safepoints (`IC`) | Final Heap | Stalls |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | 8.56 s | 15.79 ms | `13.5 / 12.0 / 20.2` | 20.0 | 11.31 ms (`88 TPS`) | 2.64 s | 28 / `249.93` / `720.7 ms` | 0.146 ms | 118 (**50**) | 1,477 MB | 0 |
+| **Temurin 21 GenZGC** | 10.65 s | 18.89 ms | `18.6 / 13.7 / 24.0` | 20.0 | 13.83 ms (`72 TPS`) | 2.75 s | 47 / `0.014` / `0.46 ms` | — | 134 (**49**) | 2,290 MB | 0 |
+| **Stratum G1GC (JEP 522)** | 8.17 s | 15.71 ms | `13.4 / 11.9 / 18.6` | 20.0 | 11.61 ms (`86 TPS`) | 1.91 s | 24 / **`121.25`** / `321.3 ms` | **`0.042 ms`** | 39 (`0`) | 1,110 MB | 0 |
+| **Stratum G1GC + COH** | **8.12 s** | **15.44 ms** | **`13.0 / 11.8 / 17.7`** | 20.0 | **11.09 ms (`90 TPS`)** | **1.79 s (-32%)** | **18** / `133.94` / **`300.9 ms`** | **`0.043 ms`** | **23 (`0`, -81%)** | 1,027 MB | 0 |
+| **Stratum GenZGC + COH** | 11.12 s | 17.26 ms | `14.2 / 12.8 / 17.3` | 20.0 | 12.77 ms (`78 TPS`) | 1.83 s | 50 / **`0.013`** / **`0.42 ms`** | — | 57 (`0`) | 826 MB | 0 |
+| **Stratum GenShen + COH** | 8.46 s | 19.45 ms | `14.1 / 12.1 / 29.0` | 19.22 | 12.55 ms (`79 TPS`) | 1.89 s | 40 / `0.819` / `4.25 ms` | — | 45 (`0`) | **787 MB** | 0 |
+
+#### Tier L3 — Peak SMP Near 50 ms Cliff (`4,096` chunks, `2,349` entities, `512` active hoppers, `48` minecarts)
+
+| Configuration | Boot | RT `5s` Avg | RT `10s` (`avg/min/max`) | `1m` TPS | Sprint `150t` (`ms/t`) | `save-all` | STW GC (`n` / Max / Sum) | G1 `Merge Roots` | Safepoints (`IC`) | Final Heap | Stalls |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | 8.72 s | 43.31 ms | `31.6 / 28.8 / 35.6` | 19.22 | 29.97 ms (`33 TPS`) | 4.15 s | 35 / `458.97` / `1,027.7 ms` | 0.231 ms | 132 (**57**) | 1,157 MB | 0 |
+| **Temurin 21 GenZGC** | 10.96 s | 44.79 ms | `30.9 / 28.3 / 35.0` | 19.19 | 28.99 ms (`34 TPS`) | 4.43 s | 62 / `0.014` / `0.57 ms` | — | 147 (**48**) | 1,184 MB | 0 |
+| **Stratum G1GC (JEP 522)** | **8.29 s** | **41.45 ms** | `31.1 / 28.8 / 35.5` | 19.20 | 29.40 ms (`34 TPS`) | 2.71 s | 29 / **`148.29 (-68%)`** / **`505.3 ms`** | **`0.041 ms (-82%)`** | 47 (`0`) | 2,050 MB | 0 |
+| **Stratum G1GC + COH** | 8.41 s | 41.91 ms | `29.6 / 27.0 / 34.1` | 19.20 | 28.47 ms (`35 TPS`) | 2.75 s | **22** / `193.52` / `511.7 ms` | **`0.051 ms`** | **29 (`0`, -78%)** | 2,041 MB | 0 |
+| **Stratum GenZGC + COH** | 11.35 s | 52.39 ms | `33.0 / 30.1 / 37.4` | 18.24 | 31.41 ms (`31 TPS`) | **2.68 s (-40%)** | 63 / **`0.013`** / **`0.52 ms`** | — | 71 (`0`) | 1,260 MB | 0 |
+| **Stratum GenShen + COH** | 8.93 s | 48.49 ms | **`28.5 / 25.2 / 54.2`** | 18.43 | **27.23 ms (`37 TPS`, -9.1%)** | 3.01 s | 47 / `0.552` / `4.95 ms` | — | 52 (`0`) | 2,019 MB | 0 |
+
+#### Tier L4 — Overload / Raid Event (`4,096` chunks, `3,583` entities, `1,024` active hoppers, `96` minecarts)
+
+| Configuration | Boot | RT `5s` Avg | RT `10s` (`avg/min/max`) | `1m` TPS | Sprint `100t` (`ms/t`) | `save-all` | STW GC (`n` / Max / Sum) | G1 `Merge Roots` | Safepoints (`IC`) | Final Heap | Stalls |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | 8.90 s | 132.84 ms | `121.3 / 96.5 / 166.2` | 14.31 | 107.80 ms (`9.3 TPS`) | 4.29 s | 52 / `367.80` / `1,312.9 ms` | 0.215 ms | 145 (**53**) | 994 MB | 0 |
+| **Temurin 21 GenZGC** | 11.00 s | 148.74 ms | `163.0 / 122.9 / 573.6` | 14.08 | 117.33 ms (`8.5 TPS`) | 4.30 s | 98 / `0.021` / `0.95 ms` | — | 182 (**45**) | 1,622 MB | **2** *(288 ms)* |
+| **Stratum G1GC (JEP 522)** | 8.72 s | **129.08 ms** | **`114.9 / 94.0 / 150.7`** | **14.40** | **102.53 ms (`9.8 TPS`, -4.9%)** | 3.15 s | 45 / **`181.09 (-51%)`** / `1,003.2 ms` | **`0.055 ms (-74%)`** | 55 (`0`) | 2,303 MB | 0 |
+| **Stratum G1GC + COH** | **8.49 s** | 130.11 ms | `116.9 / 100.3 / 141.9` | 14.36 | 104.14 ms (`9.6 TPS`) | **2.63 s (-39%)** | **39** / `211.16` / **`963.3 ms`** | **`0.059 ms`** | **45 (`0`, -69%)** | 2,171 MB | 0 |
+| **Stratum GenZGC + COH** | 11.59 s | 144.80 ms | `156.2 / 116.6 / 646.8` | 14.17 | 113.18 ms (`8.8 TPS`) | 2.90 s | 94 / **`0.013`** / **`0.77 ms`** | — | 101 (`0`) | 1,828 MB | **0 (-100%)** |
+| **Stratum GenShen + COH** | 9.19 s | 141.44 ms | `136.8 / 98.4 / 367.5` | 14.27 | 106.46 ms (`9.4 TPS`) | 2.98 s | 77 / `0.457` / `8.75 ms` | — | 82 (`0`) | **1,011 MB** | **0** |
+
+#### Tier L5 — Extreme Breaking-Point Torture (`6,400` chunks, `5,706` entities, `1,536` active hoppers, `128` minecarts)
+
+| Configuration | Boot | RT `5s` Avg | RT `10s` (`avg/min/max`) | `1m` TPS | Sprint `80t` (`ms/t`) | `save-all` | STW GC (`n` / Max / Sum) | G1 `Merge Roots` | Safepoints (`IC`) | Final Heap | Stalls |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Temurin 21 G1GC** | 8.94 s | 210.79 ms | `177.1 / 133.5 / 1393.2` | 13.45 | 210.09 ms (`4.8 TPS`) | 6.52 s | 61 / `339.57` / `2,002.5 ms` | 0.246 ms | 167 (**50**) | 1,269 MB | 0 |
+| **Temurin 21 GenZGC** | 11.55 s | 222.29 ms | `176.2 / 143.2 / 2309.6` | 13.51 | 235.38 ms (`4.2 TPS`) | 6.43 s | 120 / `0.023` / `1.20 ms` | — | 200 (**42**) | 2,678 MB | **62** *(13.84 s!)* |
+| **Stratum G1GC (JEP 522)** | **8.63 s** | **209.28 ms** | `177.4 / 200.6 / 1388.5` | 13.43 | **205.44 ms (`4.9 TPS`)** | 4.25 s | 50 / **`248.50 (-27%)`** / `1,666.0 ms` | **`0.058 ms (-76%)`** | 59 (`0`) | 1,974 MB | 0 |
+| **Stratum G1GC + COH** | 8.85 s | 210.59 ms | `176.9 / 199.1 / 1311.5` | 13.41 | 206.22 ms (`4.8 TPS`) | **3.94 s (-40%)** | **45** / `268.18` / **`1,580.4 ms`** | **`0.067 ms`** | **47 (`0`, -72%)** | 1,442 MB | 0 |
+| **Stratum GenZGC + COH** | 11.83 s | 222.12 ms | `175.6 / 170.5 / 1939.0` | 13.25 | 218.97 ms (`4.6 TPS`, **-7.0%**) | 4.53 s | 107 / **`0.025`** / **`0.95 ms`** | — | 114 (`0`) | **1,430 MB (-47%)** | **9 (-85.5%)** *(5.50 s)* |
+| **Stratum GenShen + COH** | 9.31 s | 220.79 ms | `176.6 / 208.1 / 2023.0` | 13.31 | 213.74 ms (`4.7 TPS`) | 4.47 s | 93 / **`0.541`** / **`11.88 ms (-99.4%)`** | — | 98 (`0`) | 1,815 MB | **0 (-100%)** |
+
+### 17.3 Key Scaling Insights (`L1` → `L5`)
+
+> - **JEP 522 G1 `Merge Heap Roots` Scales Flatly Across 6.25× Chunks & 7.4× Entities:** While Temurin 21's G1 `Merge Heap Roots` swells `+116%` from `0.114 ms` (`L1`) to `0.246 ms` (`L5`), **Stratum Tier D4 (JEP 522) stays flat at `0.039–0.058 ms`** across every single tier (**`2.9×` to `5.6×` faster**, cutting root-merging overhead by **-66% to -82%**!).
+> - **G1 Max Freeze Collapsed by 50–68% Under Real SMP Peak (`L1`–`L4`):** Temurin G1 hit **`249.9 ms` (`L2`)**, **`459.0 ms` (`L3`)**, **`367.8 ms` (`L4`)**, and **`339.6 ms` (`L5`)** single STW freezes. Stratum G1 cut worst pauses by **`-59.9%` (`L1`)**, **`-51.5%` (`L2`)**, **`-67.7%` (`L3`: `459 → 148 ms`)**, **`-50.8%` (`L4`: `368 → 181 ms`)**, and **`-26.8%` (`L5`)**, while halving total GC pause time on `L1`–`L3` (`-51%` to `-58%`) and trimming `L4`–`L5` by `-21%` to `-27%`.
+> - **ZGC Allocation Stalls Exposed at `L4`/`L5` — Stratum Cuts Stalls by 85.5–100% & GenShen Hits ZERO Stalls:** On an `8G` heap at `L4`–`L5`, **Temurin GenZGC stalled `2` times (`288 ms`, freezing `Server thread` for `166 ms`) on `L4` and `62` times (`13.84 s` total stall, `2,056 ms` max!) on `L5`**, degrading `L5` sprint MSPT to `235.4 ms`. **Stratum GenZGC + COH** eliminated `100%` of stalls on `L4` (`0`), cut `L5` stalls by **`-85.5%`** (`62 → 9`, `-60.2%` stall time, only during the initial `t=16.5 s` burst), shrank live `L5` heap by **`-46.6%` (`2,678 → 1,430 MB`)**, and beat Temurin GenZGC's `L5` sprint by **`-7.0%`**. Even better, **Stratum GenShenandoah + COH had `0` Allocation Stalls, `0` Degenerated GCs, and `0` Full GCs across all 5 tiers** (`0.541 ms` max STW pause at `L5`, `-99.4%` total GC time vs Temurin G1) while taking **#1 fastest uncapped sprint (`27.23 ms`, `-9.1%`) on `L3`**!
+> - **Autosave (`save-all flush`) Speedup Widens to -40% on Large Worlds:** As world persistence scaled from `1,024` to `6,400` chunks + `5,706` entities + `1,536` hoppers, Stratum's staged `libdeflate` + `zlib-ng` saved **`2.58` full seconds per flush on `L5`** (`6.52 s → 3.94 s`, **`-39.6%`**), **`-38.7%` on `L4`**, and **`-35%` to `-40%` on `L3`**!
+> - **Zero `ICBufferFull` Safepoints & Zero CodeCache Thrashing Across All 20 Stratum Runs:** Temurin suffered `39–57` `VM_ICBufferFull` STW safepoints in every single run (`111–200` total safepoints) and flushed `~22.5 MB` of compiled code on `L4`–`L5` (`71.2 MB` peak → `48.7 MB`). Stratum ran **`0` `ICBufferFull` pauses across all 20 runs** (`22–47` total safepoints on `G1+COH`, **`-69%` to `-81%`**) with lower peak CodeCache (`65.7 MB` on `L5`) and zero eviction churn.
+> - **Practical GC Selection Guide from `L1`–`L5` Data:**
+>   - **Best Overall Throughput & Tightest Safepoints (`L1`–`L5`):** **`-XX:+UseG1GC -XX:+UseCompactObjectHeaders`** (fastest `L1`/`L2` MSPT & sprint, fastest `L4`/`L5` saves, lowest safepoint count `22–47`, zero stalls at any load).
+>   - **Best Sub-Millisecond Latency Under Heavy Overload (`L3`–`L5`, `8G` Heap):** **`-XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:+UseCompactObjectHeaders`** (`<= 0.82 ms` max STW pause, **`0` stalls** even at `L5` extreme, #1 fastest `L3` sprint `27.23 ms`).
+>   - **Ultra-Low `11–25 µs` Microsecond Pauses (`L1`–`L4` or `12G+` Heap):** **`-XX:+UseZGC -XX:+UseCompactObjectHeaders`** (`0.011–0.025 ms` max STW pause, `0` stalls through `L4`; allocate `12G+` heap for `L5`-class extreme chunk bursts).
