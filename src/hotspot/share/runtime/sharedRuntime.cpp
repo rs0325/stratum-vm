@@ -177,6 +177,7 @@ int SharedRuntime::_generic_array_copy_ctr=0;
 int SharedRuntime::_slow_array_copy_ctr=0;
 int SharedRuntime::_find_handler_ctr=0;
 int SharedRuntime::_rethrow_ctr=0;
+int SharedRuntime::_unsafe_set_memory_ctr=0;
 
 int     SharedRuntime::_ICmiss_index                    = 0;
 int     SharedRuntime::_ICmiss_count[SharedRuntime::maxICmiss_count];
@@ -679,6 +680,7 @@ JRT_END
 
 // ret_pc points into caller; we are returning caller's exception handler
 // for given exception
+// Note that the implementation of this method assumes it's only called when an exception has actually occured
 address SharedRuntime::compute_compiled_exc_handler(CompiledMethod* cm, address ret_pc, Handle& exception,
                                                     bool force_unwind, bool top_frame_only, bool& recursive_exception_occurred) {
   assert(cm != nullptr, "must exist");
@@ -781,6 +783,9 @@ address SharedRuntime::compute_compiled_exc_handler(CompiledMethod* cm, address 
     return nullptr;
   }
 
+  if (handler_bci != -1) { // did we find a handler in this method?
+    sd->method()->set_exception_handler_entered(handler_bci); // profile
+  }
   return nm->code_begin() + t->pco();
 }
 
@@ -2305,6 +2310,7 @@ void SharedRuntime::print_statistics() {
   if (_slow_array_copy_ctr) tty->print_cr("%5d slow array copies", _slow_array_copy_ctr);
   if (_find_handler_ctr) tty->print_cr("%5d find exception handler", _find_handler_ctr);
   if (_rethrow_ctr) tty->print_cr("%5d rethrow handler", _rethrow_ctr);
+  if (_unsafe_set_memory_ctr) tty->print_cr("%5d unsafe set memorys", _unsafe_set_memory_ctr);
 
   AdapterHandlerLibrary::print_statistics();
 

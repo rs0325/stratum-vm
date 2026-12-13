@@ -546,6 +546,8 @@ class SharedRuntime: AllStatic {
   static int _generic_array_copy_ctr;      // Slow-path includes type decoding
   static int _slow_array_copy_ctr;         // Slow-path failed out to a method call
 
+  static int _unsafe_set_memory_ctr;       // Slow-path includes alignment checks
+
   static int _new_instance_ctr;            // 'new' object requires GC
   static int _new_array_ctr;               // 'new' array requires GC
   static int _multi2_ctr, _multi3_ctr, _multi4_ctr, _multi5_ctr;

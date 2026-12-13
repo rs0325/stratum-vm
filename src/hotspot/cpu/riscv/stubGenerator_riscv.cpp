@@ -4445,7 +4445,7 @@ class StubGenerator: public StubCodeGenerator {
     StubRoutines::_forward_exception_entry = generate_forward_exception();
 
     if (UnsafeCopyMemory::_table == nullptr) {
-      UnsafeCopyMemory::create_table(8);
+      UnsafeCopyMemory::create_table(8 + 4); // 8 for copyMemory; 4 for setMemory
     }
 
     StubRoutines::_call_stub_entry =

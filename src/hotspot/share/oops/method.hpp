@@ -344,6 +344,9 @@ class Method : public Metadata {
     return _method_data;
   }
 
+  // mark an exception handler as entered (used to prune dead catch blocks in C2)
+  void set_exception_handler_entered(int handler_bci);
+
   void set_method_data(MethodData* data);
 
   MethodCounters* method_counters() const {

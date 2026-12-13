@@ -151,6 +151,10 @@ public:
     return AbstractRegSet(bits);
   }
 
+  bool contains(RegImpl reg) const {
+    return (AbstractRegSet(reg).bits() & bits()) != 0;
+  }
+
   uint size() const { return population_count(_bitset); }
 
   uint32_t bits() const { return _bitset; }
@@ -182,6 +186,12 @@ public:
     if (r->is_valid())
       _regs -= r;
     return *this;
+  }
+
+  RegSetIterator operator++(int) {
+    RegSetIterator r = *this;
+    ++(*this);
+    return r;
   }
 
   RegSetIterator<RegImpl>& operator=(const RegSetIterator<RegImpl>& mit) {

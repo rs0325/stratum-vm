@@ -793,6 +793,9 @@
                                                                             \
   product(bool, InlineSecondarySupersTest, true, DIAGNOSTIC,                \
           "Inline the secondary supers hash lookup.")                       \
+                                                                            \
+  develop(bool, StressPrunedExceptionHandlers, false,                       \
+          "Always prune exception handlers")                                \
 
  // end of C2_FLAGS
 
