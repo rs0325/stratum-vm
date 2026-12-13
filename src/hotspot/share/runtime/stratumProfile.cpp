@@ -17,6 +17,7 @@
 #include "compiler/compiler_globals.hpp"
 #include "gc/shared/gc_globals.hpp"
 #include "gc/shared/tlab_globals.hpp"
+#include "jvm_io.h"
 #include "logging/log.hpp"
 #include "runtime/arguments.hpp"
 #include "runtime/globals.hpp"
@@ -25,6 +26,7 @@
 #include "runtime/os.hpp"
 #include "runtime/stratumProfile.hpp"
 #include "utilities/align.hpp"
+#include "utilities/formatBuffer.hpp"
 #include "utilities/macros.hpp"
 
 #if INCLUDE_G1GC
@@ -235,8 +237,8 @@ void StratumProfileConfig::apply_compiler_ergo(Mode mode) {
     FLAG_SET_ERGO_IF_DEFAULT(NonNMethodCodeHeapSize, 16 * M);
   }
 
-  // Enlarge InlineCacheBuffer to prevent VM_ICBufferFull STW safepoint pauses.
-  FLAG_SET_ERGO_IF_DEFAULT(InlineCacheBufferSize, 256 * K);
+  // ICStubs / InlineCacheBuffer and VM_ICBufferFull STW safepoints have been
+  // completely eliminated by JDK-8322630 (lock-free CompiledICData).
 
   // Reduce premature CodeCache-triggered GCs and C1 throttling during modpack load.
   FLAG_SET_ERGO_IF_DEFAULT(SweeperThreshold, 25.0);

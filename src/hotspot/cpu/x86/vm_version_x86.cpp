@@ -45,6 +45,7 @@ int VM_Version::_cpu;
 int VM_Version::_model;
 int VM_Version::_stepping;
 bool VM_Version::_has_intel_jcc_erratum;
+bool VM_Version::_supports_vex_vpclmulqdq = false;
 VM_Version::CpuidInfo VM_Version::_cpuid_info = { 0, };
 
 #define DECLARE_CPU_FEATURE_NAME(id, name, bit) name,
@@ -1077,6 +1078,20 @@ void VM_Version::get_processor_features() {
       warning("CLMUL instructions not available on this CPU (AVX may also be required)");
     FLAG_SET_DEFAULT(UseCLMUL, false);
   }
+
+  // Detect VEX-256 VPCLMULQDQ (CPUID.07H:ECX.VPCLMULQDQ[bit 10]) independently of
+  // AVX-512 so Intel 12th-15th Gen / Core Ultra (AVX-512 fused off, UseAVX == 2)
+  // and AVX-512 CPUs running with -XX:UseAVX=2 can use 256-bit YMM VPCLMULQDQ
+  // without exposing CPU_AVX512_VPCLMULQDQ to any EVEX/ZMM paths.
+  _supports_vex_vpclmulqdq =
+    (_cpuid_info.std_max_function >= 7) &&
+    (_cpuid_info.sef_cpuid7_ecx.bits.avx512_vpclmulqdq != 0) &&
+    (UseAVX >= 2) &&
+    supports_avx2() &&
+    supports_sse4_1() &&
+    UseCLMUL &&
+    !is_knights_family() &&
+    os_supports_avx_vectors();
 
   if (UseCLMUL && (UseSSE > 2)) {
     if (FLAG_IS_DEFAULT(UseCRC32Intrinsics)) {

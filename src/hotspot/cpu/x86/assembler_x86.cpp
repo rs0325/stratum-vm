@@ -10783,6 +10783,16 @@ void Assembler::vbroadcastf128(XMMRegister dst, Address src, int vector_len) {
   emit_operand(dst, src, 0);
 }
 
+void Assembler::vbroadcasti128(XMMRegister dst, Address src) {
+  assert(VM_Version::supports_avx2(), "");
+  assert(dst != xnoreg && dst->encoding() < 16, "sanity");
+  InstructionMark im(this);
+  InstructionAttr attributes(AVX_256bit, /* vex_w */ false, /* legacy_mode */ true, /* no_mask_reg */ true, /* uses_vl */ true);
+  vex_prefix(src, 0, dst->encoding(), VEX_SIMD_66, VEX_OPCODE_0F_38, &attributes);
+  emit_int8(0x5A);
+  emit_operand(dst, src, 0);
+}
+
 // gpr source broadcast forms
 
 // duplicate 1-byte integer data from src into programmed locations in dest : requires AVX512BW and AVX512VL
@@ -11009,8 +11019,17 @@ void Assembler::pclmulqdq(XMMRegister dst, XMMRegister src, int mask) {
 
 // Carry-Less Multiplication Quadword
 void Assembler::vpclmulqdq(XMMRegister dst, XMMRegister nds, XMMRegister src, int mask) {
-  assert(VM_Version::supports_avx() && VM_Version::supports_clmul(), "");
-  InstructionAttr attributes(AVX_128bit, /* vex_w */ false, /* legacy_mode */ true, /* no_mask_reg */ true, /* uses_vl */ true);
+  vpclmulqdq(dst, nds, src, mask, AVX_128bit);
+}
+
+void Assembler::vpclmulqdq(XMMRegister dst, XMMRegister nds, XMMRegister src, int mask, int vector_len) {
+  assert(vector_len == AVX_128bit || vector_len == AVX_256bit, "VEX vpclmulqdq supports 128-bit and 256-bit only");
+  assert(vector_len == AVX_128bit ? (VM_Version::supports_avx() && VM_Version::supports_clmul())
+                                  : VM_Version::supports_vex_vpclmulqdq(),
+         "Requires AVX+CLMUL (128-bit) or VEX VPCLMULQDQ (256-bit) support");
+  assert(dst->encoding() < 16 && nds->encoding() < 16 && src->encoding() < 16,
+         "VEX vpclmulqdq requires xmm0..xmm15");
+  InstructionAttr attributes(vector_len, /* vex_w */ false, /* legacy_mode */ true, /* no_mask_reg */ true, /* uses_vl */ true);
   int encode = vex_prefix_and_encode(dst->encoding(), nds->encoding(), src->encoding(), VEX_SIMD_66, VEX_OPCODE_0F_3A, &attributes);
   emit_int24(0x44, (0xC0 | encode), (unsigned char)mask);
 }

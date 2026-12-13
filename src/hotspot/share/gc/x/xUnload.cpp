@@ -89,24 +89,24 @@ class XCompiledICProtectionBehaviour : public CompiledICProtectionBehaviour {
 public:
   virtual bool lock(CompiledMethod* method) {
     nmethod* const nm = method->as_nmethod();
-    XReentrantLock* const lock = XNMethod::lock_for_nmethod(nm);
+    XReentrantLock* const lock = XNMethod::ic_lock_for_nmethod(nm);
     lock->lock();
     return true;
   }
 
   virtual void unlock(CompiledMethod* method) {
     nmethod* const nm = method->as_nmethod();
-    XReentrantLock* const lock = XNMethod::lock_for_nmethod(nm);
+    XReentrantLock* const lock = XNMethod::ic_lock_for_nmethod(nm);
     lock->unlock();
   }
 
   virtual bool is_safe(CompiledMethod* method) {
-    if (SafepointSynchronize::is_at_safepoint()) {
+    if (SafepointSynchronize::is_at_safepoint() || method->is_unloading()) {
       return true;
     }
 
     nmethod* const nm = method->as_nmethod();
-    XReentrantLock* const lock = XNMethod::lock_for_nmethod(nm);
+    XReentrantLock* const lock = XNMethod::ic_lock_for_nmethod(nm);
     return lock->is_owned();
   }
 };

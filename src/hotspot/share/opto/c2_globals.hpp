@@ -796,6 +796,15 @@
                                                                             \
   develop(bool, StressPrunedExceptionHandlers, false,                       \
           "Always prune exception handlers")                                \
+                                                                            \
+  product(bool, UsePolymorphicSubtypeCheck, true,                           \
+          "Emit polymorphic profiled klass guard cascade for "              \
+          "instanceof/checkcast")                                           \
+                                                                            \
+  product(intx, PolymorphicSubtypeCheckMaxTypes, 3,                         \
+          "Maximum profiled concrete classes in polymorphic "               \
+          "instanceof/checkcast cascade")                                   \
+          range(0, 8)                                                       \
 
  // end of C2_FLAGS
 

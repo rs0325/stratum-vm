@@ -24,7 +24,6 @@
 #include "precompiled.hpp"
 #include "code/relocInfo.hpp"
 #include "code/nmethod.hpp"
-#include "code/icBuffer.hpp"
 #include "gc/shared/barrierSet.hpp"
 #include "gc/shared/barrierSetNMethod.hpp"
 #include "gc/shared/classUnloadingContext.hpp"
@@ -98,6 +97,10 @@ void XNMethod::attach_gc_data(nmethod* nm) {
 
 XReentrantLock* XNMethod::lock_for_nmethod(nmethod* nm) {
   return gc_data(nm)->lock();
+}
+
+XReentrantLock* XNMethod::ic_lock_for_nmethod(nmethod* nm) {
+  return gc_data(nm)->ic_lock();
 }
 
 void XNMethod::log_register(const nmethod* nm) {
@@ -273,58 +276,43 @@ void XNMethod::nmethods_do(NMethodClosure* cl) {
 
 class XNMethodUnlinkClosure : public NMethodClosure {
 private:
-  bool          _unloading_occurred;
-  volatile bool _failed;
-
-  void set_failed() {
-    Atomic::store(&_failed, true);
-  }
+  bool _unloading_occurred;
 
 public:
   XNMethodUnlinkClosure(bool unloading_occurred) :
-      _unloading_occurred(unloading_occurred),
-      _failed(false) {}
+      _unloading_occurred(unloading_occurred) {}
 
   virtual void do_nmethod(nmethod* nm) {
-    if (failed()) {
-      return;
-    }
-
     if (nm->is_unloading()) {
       XLocker<XReentrantLock> locker(XNMethod::lock_for_nmethod(nm));
       nm->unlink();
       return;
     }
 
-    XLocker<XReentrantLock> locker(XNMethod::lock_for_nmethod(nm));
+    {
+      XLocker<XReentrantLock> locker(XNMethod::lock_for_nmethod(nm));
 
-    if (XNMethod::is_armed(nm)) {
-      // Heal oops and arm phase invariantly
-      XNMethod::nmethod_oops_barrier(nm);
-      XNMethod::set_guard_value(nm, 0);
+      if (XNMethod::is_armed(nm)) {
+        // Heal oops and arm phase invariantly
+        XNMethod::nmethod_oops_barrier(nm);
+        XNMethod::set_guard_value(nm, 0);
+      }
     }
 
     // Clear compiled ICs and exception caches
-    if (!nm->unload_nmethod_caches(_unloading_occurred)) {
-      set_failed();
-    }
-  }
-
-  bool failed() const {
-    return Atomic::load(&_failed);
+    XLocker<XReentrantLock> locker(XNMethod::ic_lock_for_nmethod(nm));
+    nm->unload_nmethod_caches(_unloading_occurred);
   }
 };
 
 class XNMethodUnlinkTask : public XTask {
 private:
   XNMethodUnlinkClosure _cl;
-  ICRefillVerifier*     _verifier;
 
 public:
-  XNMethodUnlinkTask(bool unloading_occurred, ICRefillVerifier* verifier) :
+  XNMethodUnlinkTask(bool unloading_occurred) :
       XTask("XNMethodUnlinkTask"),
-      _cl(unloading_occurred),
-      _verifier(verifier) {
+      _cl(unloading_occurred) {
     XNMethodTable::nmethods_do_begin();
   }
 
@@ -333,33 +321,13 @@ public:
   }
 
   virtual void work() {
-    ICRefillVerifierMark mark(_verifier);
     XNMethodTable::nmethods_do(&_cl);
-  }
-
-  bool success() const {
-    return !_cl.failed();
   }
 };
 
 void XNMethod::unlink(XWorkers* workers, bool unloading_occurred) {
-  for (;;) {
-    ICRefillVerifier verifier;
-
-    {
-      XNMethodUnlinkTask task(unloading_occurred, &verifier);
-      workers->run(&task);
-      if (task.success()) {
-        return;
-      }
-    }
-
-    // Cleaning failed because we ran out of transitional IC stubs,
-    // so we have to refill and try again. Refilling requires taking
-    // a safepoint, so we temporarily leave the suspendible thread set.
-    SuspendibleThreadSetLeaver sts;
-    InlineCacheBuffer::refill_ic_stubs();
-  }
+  XNMethodUnlinkTask task(unloading_occurred);
+  workers->run(&task);
 }
 
 void XNMethod::purge() {

@@ -2822,6 +2822,239 @@ address StubGenerator::generate_base64_decodeBlock() {
 }
 
 
+// Fold a 256-bit (32-byte) CRC accumulator forward using VEX-256 VPCLMULQDQ
+// and XOR the next 32 bytes directly from memory. Pure VEX encoding (ymm0..ymm15).
+void StubGenerator::fold256bit_crc32_avx2(XMMRegister ycrc, XMMRegister yK, XMMRegister ytmp,
+                                          Register buf, int offset) {
+  __ vpclmulqdq(ytmp, ycrc, yK, 0x10, Assembler::AVX_256bit);
+  __ vpclmulqdq(ycrc, ycrc, yK, 0x01, Assembler::AVX_256bit);
+  __ vpxor(ycrc, ycrc, ytmp, Assembler::AVX_256bit);
+  __ vpxor(ycrc, ycrc, Address(buf, offset), Assembler::AVX_256bit);
+}
+
+/**
+ * Compute CRC32 / CRC32C using VEX-256 VPCLMULQDQ (ymm0..ymm15, zero EVEX).
+ * Precondition: len >= 128.
+ *
+ * Uses an 8xYMM (256B/iter) unrolled loop for len >= 512 to saturate dual
+ * 256-bit CLMUL pipes (Arrow Lake / Zen 4 / Zen 5) and a 4xYMM (128B/iter)
+ * loop for 128 <= len < 512 using only volatile ymm0..ymm5 (zero Win64 XMM
+ * spills on small/medium buffers; saves/restores xmm6..xmm9 only on the
+ * >= 512B path under _WIN64).
+ */
+void StubGenerator::kernel_crc32_avx2_vpclmulqdq(Register crc, Register buf, Register len,
+                                                 Register table, Register tmp1, Register tmp2) {
+  assert_different_registers(crc, buf, len, table, tmp1, tmp2, rax);
+
+  Label L_fold_256_B_loop, L_fold_128_B_setup, L_fold_128_B_loop;
+  Label L_fold_128_B_register, L_16B_reduction_loop, L_final_reduction_for_128;
+  Label L_128_done;
+
+  // VEX-128 movdl zeroes bits [255:32] of ymm5.
+  __ movdl(xmm5, crc);
+
+  // Load initial 128 bytes into ymm0..ymm3 and XOR initial crc into lane 0.
+  __ vmovdqu(xmm0, Address(buf, 0 * 32));
+  __ vmovdqu(xmm1, Address(buf, 1 * 32));
+  __ vmovdqu(xmm2, Address(buf, 2 * 32));
+  __ vmovdqu(xmm3, Address(buf, 3 * 32));
+  __ vpxor(xmm0, xmm0, xmm5, Assembler::AVX_256bit);
+
+  // Broadcast 128B fold constant (rk3, rk4) into both 128-bit lanes of ymm4.
+  __ vbroadcasti128(xmm4, Address(table, 2 * 16));
+
+  __ addptr(buf, 128);
+  __ subl(len, 128);
+
+  // If remaining len >= 384 (original len >= 512), run the 8xYMM 256B/iter loop.
+  __ cmpl(len, 384);
+  __ jcc(Assembler::less, L_fold_128_B_setup);
+
+#ifdef _WIN64
+  // Preserve Win64 callee-saved xmm6..xmm9 (lower 128 bits) via VEX-128 movdqu.
+  __ subptr(rsp, 4 * 16);
+  __ movdqu(Address(rsp, 0 * 16), xmm6);
+  __ movdqu(Address(rsp, 1 * 16), xmm7);
+  __ movdqu(Address(rsp, 2 * 16), xmm8);
+  __ movdqu(Address(rsp, 3 * 16), xmm9);
+#endif
+
+  // Load next 128 bytes into ymm4..ymm7; broadcast 256B fold constant (rk-1, rk-2) into ymm8.
+  __ vmovdqu(xmm4, Address(buf, 0 * 32));
+  __ vmovdqu(xmm5, Address(buf, 1 * 32));
+  __ vmovdqu(xmm6, Address(buf, 2 * 32));
+  __ vmovdqu(xmm7, Address(buf, 3 * 32));
+  __ vbroadcasti128(xmm8, Address(table, 0 * 16));
+  __ addptr(buf, 128);
+  __ subl(len, 128); // remaining len >= 256
+
+  __ align(OptoLoopAlignment);
+  __ BIND(L_fold_256_B_loop);
+  fold256bit_crc32_avx2(xmm0, xmm8, xmm9, buf, 0 * 32);
+  fold256bit_crc32_avx2(xmm1, xmm8, xmm9, buf, 1 * 32);
+  fold256bit_crc32_avx2(xmm2, xmm8, xmm9, buf, 2 * 32);
+  fold256bit_crc32_avx2(xmm3, xmm8, xmm9, buf, 3 * 32);
+  fold256bit_crc32_avx2(xmm4, xmm8, xmm9, buf, 4 * 32);
+  fold256bit_crc32_avx2(xmm5, xmm8, xmm9, buf, 5 * 32);
+  fold256bit_crc32_avx2(xmm6, xmm8, xmm9, buf, 6 * 32);
+  fold256bit_crc32_avx2(xmm7, xmm8, xmm9, buf, 7 * 32);
+  __ addptr(buf, 256);
+  __ subl(len, 256);
+  __ cmpl(len, 256);
+  __ jcc(Assembler::greaterEqual, L_fold_256_B_loop);
+
+  // Fold 256B (ymm0..ymm7) -> 128B (ymm0..ymm3) using 128B fold constant (rk3, rk4).
+  __ vbroadcasti128(xmm8, Address(table, 2 * 16));
+  __ vpclmulqdq(xmm9, xmm0, xmm8, 0x10, Assembler::AVX_256bit);
+  __ vpclmulqdq(xmm0, xmm0, xmm8, 0x01, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm9, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm4, Assembler::AVX_256bit);
+
+  __ vpclmulqdq(xmm9, xmm1, xmm8, 0x10, Assembler::AVX_256bit);
+  __ vpclmulqdq(xmm1, xmm1, xmm8, 0x01, Assembler::AVX_256bit);
+  __ vpxor(xmm1, xmm1, xmm9, Assembler::AVX_256bit);
+  __ vpxor(xmm1, xmm1, xmm5, Assembler::AVX_256bit);
+
+  __ vpclmulqdq(xmm9, xmm2, xmm8, 0x10, Assembler::AVX_256bit);
+  __ vpclmulqdq(xmm2, xmm2, xmm8, 0x01, Assembler::AVX_256bit);
+  __ vpxor(xmm2, xmm2, xmm9, Assembler::AVX_256bit);
+  __ vpxor(xmm2, xmm2, xmm6, Assembler::AVX_256bit);
+
+  __ vpclmulqdq(xmm9, xmm3, xmm8, 0x10, Assembler::AVX_256bit);
+  __ vpclmulqdq(xmm3, xmm3, xmm8, 0x01, Assembler::AVX_256bit);
+  __ vpxor(xmm3, xmm3, xmm9, Assembler::AVX_256bit);
+  __ vpxor(xmm3, xmm3, xmm7, Assembler::AVX_256bit);
+
+  // Keep k128 in ymm4 in case one 128B chunk remains (128 <= len < 256).
+  __ vmovdqu(xmm4, xmm8);
+
+#ifdef _WIN64
+  __ movdqu(xmm6, Address(rsp, 0 * 16));
+  __ movdqu(xmm7, Address(rsp, 1 * 16));
+  __ movdqu(xmm8, Address(rsp, 2 * 16));
+  __ movdqu(xmm9, Address(rsp, 3 * 16));
+  __ addptr(rsp, 4 * 16);
+#endif
+
+  // 128B/iter loop (uses ONLY volatile ymm0..ymm5).
+  __ BIND(L_fold_128_B_setup);
+  __ cmpl(len, 128);
+  __ jcc(Assembler::less, L_fold_128_B_register);
+
+  __ align(OptoLoopAlignment);
+  __ BIND(L_fold_128_B_loop);
+  fold256bit_crc32_avx2(xmm0, xmm4, xmm5, buf, 0 * 32);
+  fold256bit_crc32_avx2(xmm1, xmm4, xmm5, buf, 1 * 32);
+  fold256bit_crc32_avx2(xmm2, xmm4, xmm5, buf, 2 * 32);
+  fold256bit_crc32_avx2(xmm3, xmm4, xmm5, buf, 3 * 32);
+  __ addptr(buf, 128);
+  __ subl(len, 128);
+  __ cmpl(len, 128);
+  __ jcc(Assembler::greaterEqual, L_fold_128_B_loop);
+
+  // Fold 4xYMM (128B in ymm0..ymm3) -> 1xXMM (16B in xmm0) using rows 5..12.
+  __ BIND(L_fold_128_B_register);
+  __ vmovdqu(xmm4, Address(table, 5 * 16)); // rk9-rk12 (112B, 96B)
+  __ vpclmulqdq(xmm5, xmm0, xmm4, 0x01, Assembler::AVX_256bit);
+  __ vpclmulqdq(xmm0, xmm0, xmm4, 0x10, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm5, Assembler::AVX_256bit);
+
+  __ vmovdqu(xmm4, Address(table, 7 * 16)); // rk13-rk16 (80B, 64B)
+  __ vpclmulqdq(xmm5, xmm1, xmm4, 0x01, Assembler::AVX_256bit);
+  __ vpclmulqdq(xmm1, xmm1, xmm4, 0x10, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm5, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm1, Assembler::AVX_256bit);
+
+  __ vmovdqu(xmm4, Address(table, 9 * 16)); // rk17-rk20 (48B, 32B)
+  __ vpclmulqdq(xmm5, xmm2, xmm4, 0x01, Assembler::AVX_256bit);
+  __ vpclmulqdq(xmm2, xmm2, xmm4, 0x10, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm5, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm2, Assembler::AVX_256bit);
+
+  // High 128-bit lane of ymm3 has no multiplicand (already at final 16B slot).
+  __ vextracti128(xmm1, xmm3, 1);
+  __ vmovdqu(xmm4, Address(table, 11 * 16)); // rk1, rk2 (16B) | 0, 0
+  __ vpclmulqdq(xmm5, xmm3, xmm4, 0x01, Assembler::AVX_256bit);
+  __ vpclmulqdq(xmm3, xmm3, xmm4, 0x10, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm5, Assembler::AVX_256bit);
+  __ vpxor(xmm0, xmm0, xmm3, Assembler::AVX_256bit);
+
+  // Horizontal XOR of ymm0's two 128-bit lanes + xmm1 -> xmm0.
+  __ vextracti128(xmm2, xmm0, 1);
+  __ vpxor(xmm0, xmm0, xmm2, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm1, Assembler::AVX_128bit);
+
+  // Load 16B fold constant (rk1, rk2) into xmm4.
+  __ movdqu(xmm4, Address(table, 1 * 16));
+
+  // Fold remaining full 16B chunks (0 <= len < 128).
+  __ cmpl(len, 16);
+  __ jcc(Assembler::less, L_final_reduction_for_128);
+
+  __ BIND(L_16B_reduction_loop);
+  __ vpclmulqdq(xmm1, xmm0, xmm4, 0x01, Assembler::AVX_128bit);
+  __ vpclmulqdq(xmm0, xmm0, xmm4, 0x10, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm1, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, Address(buf, 0), Assembler::AVX_128bit);
+  __ addptr(buf, 16);
+  __ subl(len, 16);
+  __ cmpl(len, 16);
+  __ jcc(Assembler::greaterEqual, L_16B_reduction_loop);
+
+  __ BIND(L_final_reduction_for_128);
+  __ testl(len, len);
+  __ jcc(Assembler::zero, L_128_done);
+
+  // Handle trailing 1..15 bytes via overlapping last-16B load (safe since total len >= 128).
+  __ movl(tmp1, len); // zero-extend 32-bit len (1..15) to 64-bit
+  __ movdqu(xmm2, xmm0);
+  __ movdqu(xmm1, Address(buf, tmp1, Address::times_1, -16));
+
+  __ lea(tmp2, ExternalAddress(StubRoutines::x86::shuf_table_crc32_avx512_addr()));
+  __ movdqu(xmm3, Address(tmp2, tmp1, Address::times_1, 0));
+
+  __ vpshufb(xmm0, xmm0, xmm3, Assembler::AVX_128bit);
+  __ vpxor(xmm3, xmm3, ExternalAddress(StubRoutines::x86::crc_by128_masks_avx512_addr() + 2 * 16), Assembler::AVX_128bit, tmp2);
+  __ vpshufb(xmm2, xmm2, xmm3, Assembler::AVX_128bit);
+  __ vpblendvb(xmm2, xmm2, xmm1, xmm3, Assembler::AVX_128bit);
+
+  __ vpclmulqdq(xmm5, xmm0, xmm4, 0x01, Assembler::AVX_128bit);
+  __ vpclmulqdq(xmm0, xmm0, xmm4, 0x10, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm5, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm2, Assembler::AVX_128bit);
+
+  __ BIND(L_128_done);
+  // 128b -> 64b -> 32b fold (rk5, rk6)
+  __ movdqu(xmm4, Address(table, 3 * 16));
+  __ movdqu(xmm1, xmm0);
+
+  // 64b fold
+  __ vpclmulqdq(xmm0, xmm0, xmm4, 0x00, Assembler::AVX_128bit);
+  __ vpsrldq(xmm1, xmm1, 0x8, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm1, Assembler::AVX_128bit);
+
+  // 32b fold
+  __ movdqu(xmm1, xmm0);
+  __ vpslldq(xmm0, xmm0, 0x4, Assembler::AVX_128bit);
+  __ vpclmulqdq(xmm0, xmm0, xmm4, 0x10, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm1, Assembler::AVX_128bit);
+
+  // Barrett reduction (rk7 = mu, rk8 = P)
+  __ vpand(xmm0, xmm0, ExternalAddress(StubRoutines::x86::crc_by128_masks_avx512_addr() + 1 * 16), Assembler::AVX_128bit, tmp2);
+  __ movdqu(xmm1, xmm0);
+  __ movdqu(xmm2, xmm0);
+  __ movdqu(xmm4, Address(table, 4 * 16));
+
+  __ vpclmulqdq(xmm0, xmm0, xmm4, 0x00, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm2, Assembler::AVX_128bit);
+  __ vpand(xmm0, xmm0, ExternalAddress(StubRoutines::x86::crc_by128_masks_avx512_addr()), Assembler::AVX_128bit, tmp2);
+  __ movdqu(xmm2, xmm0);
+  __ vpclmulqdq(xmm0, xmm0, xmm4, 0x10, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm2, Assembler::AVX_128bit);
+  __ vpxor(xmm0, xmm0, xmm1, Assembler::AVX_128bit);
+  __ pextrd(crc, xmm0, 2);
+}
+
 /**
  *  Arguments:
  *
@@ -2865,6 +3098,20 @@ address StubGenerator::generate_updateBytesCRC32() {
     __ notl(crc);
     __ kernel_crc32_avx512(crc, buf, len, table, tmp1, tmp2);
     __ notl(crc);
+  } else if (VM_Version::supports_vex_vpclmulqdq()) {
+    Label L_doSmall, L_done;
+    __ cmpl(len, 128);
+    __ jcc(Assembler::less, L_doSmall);
+
+    __ lea(table, ExternalAddress(StubRoutines::x86::crc_table_avx512_addr()));
+    __ notl(crc);
+    kernel_crc32_avx2_vpclmulqdq(crc, buf, len, table, tmp1, tmp2);
+    __ notl(crc);
+    __ jmp(L_done);
+
+    __ BIND(L_doSmall);
+    __ kernel_crc32(crc, buf, len, table, tmp1);
+    __ BIND(L_done);
   } else {
     __ kernel_crc32(crc, buf, len, table, tmp1);
   }
@@ -2929,6 +3176,18 @@ address StubGenerator::generate_updateBytesCRC32C(bool is_pclmulqdq_supported) {
 
     __ lea(j, ExternalAddress(StubRoutines::x86::crc32c_table_avx512_addr()));
     __ kernel_crc32_avx512(crc, buf, len, j, l, k);
+
+    __ jmp(L_continue);
+
+    __ bind(L_doSmall);
+  } else if (VM_Version::supports_vex_vpclmulqdq()) {
+    Label L_doSmall;
+
+    __ cmpl(len, 384);
+    __ jcc(Assembler::lessEqual, L_doSmall);
+
+    __ lea(j, ExternalAddress(StubRoutines::x86::crc32c_table_avx512_addr()));
+    kernel_crc32_avx2_vpclmulqdq(crc, buf, len, j, l, k);
 
     __ jmp(L_continue);
 

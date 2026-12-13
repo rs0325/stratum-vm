@@ -489,6 +489,10 @@ class StubGenerator: public StubCodeGenerator {
   // private void decodeBlock(byte[] src, int sp, int sl, byte[] dst, int dp, boolean isURL, isMIME);
   address generate_base64_decodeBlock();
 
+  void fold256bit_crc32_avx2(XMMRegister ycrc, XMMRegister yK, XMMRegister ytmp,
+                             Register buf, int offset);
+  void kernel_crc32_avx2_vpclmulqdq(Register crc, Register buf, Register len,
+                                    Register table, Register tmp1, Register tmp2);
   address generate_updateBytesCRC32();
   address generate_updateBytesCRC32C(bool is_pclmulqdq_supported);
 

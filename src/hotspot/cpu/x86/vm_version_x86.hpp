@@ -309,6 +309,7 @@ protected:
   static int _stepping;
 
   static bool _has_intel_jcc_erratum;
+  static bool _supports_vex_vpclmulqdq;
 
   static address   _cpuinfo_segv_addr; // address of instruction which causes SEGV
   static address   _cpuinfo_cont_addr; // address of instruction after the one which causes SEGV
@@ -690,6 +691,10 @@ public:
   static bool supports_vzeroupper()   { return (_features & CPU_VZEROUPPER) != 0; }
   static bool supports_avx512_vpopcntdq()  { return (_features & CPU_AVX512_VPOPCNTDQ) != 0; }
   static bool supports_avx512_vpclmulqdq() { return (_features & CPU_AVX512_VPCLMULQDQ) != 0; }
+  // VEX-256 VPCLMULQDQ support (available on Intel 12th-15th Gen / Core Ultra when AVX-512
+  // is fused off, and on AVX-512 CPUs running with -XX:UseAVX=2). Kept separate from
+  // CPU_AVX512_VPCLMULQDQ so no EVEX/ZMM code paths can fire when UseAVX < 3.
+  static bool supports_vex_vpclmulqdq()    { return _supports_vex_vpclmulqdq; }
   static bool supports_avx512_vaes()  { return (_features & CPU_AVX512_VAES) != 0; }
   static bool supports_gfni()         { return (_features & CPU_GFNI) != 0; }
   static bool supports_avx512_vnni()  { return (_features & CPU_AVX512_VNNI) != 0; }
