@@ -6,59 +6,34 @@
 
 脆弱で長大な 30 個以上の JVM 起動フラグに頼る代わりに、HotSpot C2 JIT・G1 / Generational ZGC・ロック・OS タイマー / スケジューラ・SIMD 圧縮・AES-NI 暗号化・NBT シリアライズ・NIO DirectByteBuffer の各最適化と、たった 1 つのエルゴノミクスフラグ **`-XX:StratumProfile=client`** / **`-XX:StratumProfile=server`** を統合しています。
 
-> マルチ環境・高負荷ベンチマーク＆耐性テスト全記録: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
+> 最新 `v1.0.0` ベンチマーク＆検証全記録: **[docs/BENCHMARKS.ja.md](docs/BENCHMARKS.ja.md)** · [English (docs/BENCHMARKS.md)](docs/BENCHMARKS.md)
 > 上流 OpenJDK README・ライセンス: **[README.openjdk.md](README.openjdk.md)** · **[LICENSE](LICENSE)**
 
 ---
 
-## 主なベンチマーク結果ハイライト
+## `v1.0.0` ベンチマーク結果ハイライト
 
-**AMD Ryzen 7 5700X (8C/16T)** 上の **Windows 11 x64**（vs Eclipse Temurin `21.0.12`）および **Ubuntu 24.04 Linux x64**（vs Ubuntu OpenJDK `21.0.13`）での実測結果：
+最新正式リリース **Stratum VM `v1.0.0`**（`--lto --pgo`）と **Eclipse Temurin `21.0.13.1+2-LTS`** を、Google Cloud 隔離環境（`c3d-standard-8`, AMD EPYC 9B14 Zen 4, 8 vCPU, 31 GiB RAM）およびネイティブ **Windows 11 x64**（AMD Ryzen 7 5700X）で計測した結果：
 
-| ワークロード | 標準 OpenJDK 21 | Stratum VM | 改善効果 |
+| ワークロード（`v1.0.0`） | Temurin `21.0.13.1` / 基準 | **Stratum VM `v1.0.0`** | 改善効果 |
 | :--- | ---: | ---: | ---: |
-| **高負荷 Paper 1.21.4 サーバー**（1,024 チャンク＋320 AI Mob＋`randomTickSpeed=60`, 2G〜8G） | 4.60〜5.91 mspt | **3.95〜4.53 mspt** | **MSPT 最大 -23.4%（TPS +30.2%）** |
-| **Paper 1.21.4 G1GC 累計 / 最大 STW 停止**（2G〜8G, Win & Linux） | 487〜754 ms / 最大 60.6 ms | **286〜445 ms / 24.2〜36.1 ms** | **GC 時間 -34〜-43%・`GCLocker` 0 回** |
-| **Paper 1.21.4 GenZGC STW 停止**（2G〜8G） | — | **p95 0.017〜0.025 ms** | **サブミリ秒停止・Allocation Stall 0 回** |
-| **16 スレッド Anvil 32KB チャンク圧縮＋展開**（`zlib-ng` + `libdeflate`） | 85.8 MB/s (Win) / 108.8 (Lin) | **512.5 MB/s (Win) / 452.5 (Lin)** | **4.16×〜5.97× 高速化** |
-| **16 スレッド Netty `AES/CFB8` 4KB 復号 / 暗号化**（8-way AES-NI Intrinsic） | 512.8 / 580.5 MB/s (Win) | **5,602.3 / 1,267.0 MB/s** | **復号 10.92× / 暗号化 2.18×** |
-| **16 スレッド MC Tick 模擬**（4-Way 多態＋`ReduceAllocationMerges`＋`atan2`＋AVX2 可変シフト） | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× 高速化・ヒープ割当 -62.5%** |
-| **16 スレッド `DirectByteBuffer` オフヒープ確保**（`@Contended`＋遅延 `calloc`） | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54×〜4.42× 高速化** |
-| **CPU 飽和負荷下 144Hz / 240Hz `parkNanos` ジッタ**（Windows 11） | 平均 +8.25 / +11.19 ms | **平均 +0.18 / +0.33 ms** | **フレーム遅延 34×〜46× 低減** |
-| **GCP 隔離 Zen 4 Paper 1.21.4 8G Tier D4（JEP 522, `--lto --pgo`）** | 9.08 mspt / 最大 GC 188.8 ms / Merge 0.119 ms / SP 115回 | **8.11〜8.50 mspt / 最大 GC `36.8〜38.3 ms` / Merge `0.036 ms` / SP `19`回（`+COH`）** | **最大 GC -80.5%・`Merge Heap Roots` -70%・SP -83.5%・起動 `7.99 s`** |
-| **5 段階 Paper 1.21.4 負荷スケーリング（L1 1k→L5 6.4k チャンク・5.7k エンティティ・1.5k ホッパー）** | L3 G1 最大 `459 ms` / L5 ZGC 停滞 `62回 (13.8s)` / L5 保存 `6.52 s` | **L3 G1 `148 ms (-68%)` / GenShen 停滞 `0回 (最大 0.54 ms)` / L5 保存 `3.94 s`** | **G1 `Merge Roots` -66〜82%・ZGC 停滞 -85.5%・保存 -40%・`ICBufferFull` 0 回** |
-| **JEP 522 8T クロスリージョン G1 書込バリア（`Field` / `Array` / `ArrayCopy`）** | 1,744 / 2,006 / 15,742 M/s | **2,758 / 3,360 / 32,648 M/s（COH）** | **Temurin 比 +58% / +68% / 2.07×（D3 比 +40〜73%）** |
-| **JEP 475 + 522 C2 コンパイル速度＆生成コードサイズ（`-XX:+CITime`）** | 36.0 KB/s / 69.2 KB（D3） | **61.1 KB/s / 55.7〜56.1 KB** | **C2 速度 +69.6%・C2 機械語サイズ -19.0〜-19.4%** |
-| **JDK 25 G1 Old 共有 `G1CardSet` リージョン RSet RAM（`-Xmx1G`）** | 定常 344 KB（ピーク 347 KB） | **定常 1.6 KB（ピーク 20 KB・Free `0 B`）** | **RSet メモリ ピーク -94.3% / 定常 -99.5%・実行 -14.3%** |
-| **Windows 11 x64 ネイティブ `simdsort.dll`（`int`/`float[100k]`・`parallelSort`）** | 5.83 / 5.32 / 3.72 ms | **0.88〜1.14 / 1.11 / 1.63 ms** | **Windows でも `int` 5.1×〜6.6×・`float` 4.79×・並列 2.28×** |
-| **GCP 隔離 Zen 4 Paper 1.21.4 8G Tier D3（`--lto --pgo`）** | SP 121回（`ICBufferFull` 52回）/ 保存 1.50 s / GC 567 ms | **SP 21回（`ICBufferFull` 0回）/ 保存 `0.99 s` / GenZGC+COH `0.31 ms`** | **セーフポイント -82.6%・保存 -34〜36%・GC -99.95%** |
-| **Zen 4 AVX-512 SIMD `Arrays.sort`（`int`/`long`/`double[100k]`）** | 5.63 / 5.37 / 6.83 ms | **0.83 / 1.29 / 1.34 ms** | **ソート 4.16×〜6.78× 高速化** |
-| **AVX2 `String.indexOf` / `arrays_hashcode` 8–31 / `MergeStores` BE** | 420〜830 ns / 4.5〜15.1 ns / 3.34 GB/s | **135〜267 ns / 3.05〜7.04 ns / 4.70 GB/s** | **indexOf 3.1× / 短配列ハッシュ 2.4× / BE書込 +41%** |
-| **VEX-256 `VPCLMULQDQ` CRC32 (`UseAVX=2`)＆C2 多態 `checkcast`** | 12.6〜13.6 GB/s / 3.50 ns | **23.8〜36.5 GB/s（Zen 4 / Win11）/ 1.31 ns** | **AVX2 CRC32 2.0×〜2.8× / 多態 IF cast 2.67×** |
-| **C2 `Reference.clear` / 8T Secondary Supers / `Unsafe.setMemory`** | 15.1〜17.8 ns / 8.48 ns / 11.75 ns | **0.49〜1.72 ns / 2.68 ns / 3.13 ns** | **clear 10〜31× / 8T supers 3.16× / setMem 3.75×** |
-| **GCP 隔離 Zen 4 Paper 1.21.4 8G Tier D1+D2（`--lto --pgo`）** | 8.50 s / 保存 1.49 s / CC 61.0 MB / GC 588 ms | **8.09 s (`7.04 s` Done) / 保存 1.03 s / CC 49.5 MB / GenShen GC `2.45 ms`** | **CodeCache -30.6% vs v0.3・保存 -30.9%・GC -99.58%** |
-| **ステージング `libdeflate` 32 KB Anvil / 64 KB NBT 圧縮**（Win & GCP） | 60.8〜74.4 / 48.1〜59.0 MB/s | **157.4〜167.2 / 141.0〜161.5 MB/s** | **チャンク/NBT 書出 2.12×〜3.36× 高速化** |
-| **Netty `DirectByteBuffer` SWAR UTF-8 復号 / 符号化**（Win & GCP） | 0.48〜0.50 / 0.22〜0.29 GB/s | **3.72〜4.70 / 3.72〜4.55 GB/s** | **Direct UTF-8 7.75×〜16.9× 高速化** |
-| **16T 共有 JAR `STORED` / Win `OVERLAPPED` `DEFLATED`** | 969.5 (Lin) / 366.2 MB/s (Win) | **5,388.5 (Lin) / 1,785.8〜7,735.1 MB/s (Win)** | **`STORED` 5.56× / Win `OVERLAPPED` 4.88×** |
-| **NBT `DataInputStream` 直接高速パス＆C2 `If-MinMax` クランプ** | 18.76〜19.26 ns / 252.1 ms | **8.31〜8.58 ns / 40.09 ms** | **NBT 読込 2.25× / クランプ SIMD 6.29×** |
-| **GCP 隔離 Zen 4 Paper 1.21.4 8G Tier C（`--lto --pgo`）** | 7.91 mspt / GC 583 ms / C2 34.1 KB/s | **7.14 mspt (G1) / 平均 `64 µs` (GenShen+COH) / C2 58.8 KB/s** | **MSPT -9.7%・GC -99.65%・C2 +72.7%** |
-| **GCP 隔離 Zen 4 Paper 1.21.4 8G GenShenandoah（JEP 404）** | 7.08 mspt / 最大 GC 195.9 ms | **6.79 mspt（10s 5.3 ms）/ 最大 0.79 ms** | **最速 MSPT（10s -11.7%）・GC 累計 -99.5%** |
-| **JEP 450 Compact Object Headers（`+UseCompactObjectHeaders`）** | 66.6 MB（200万個）/ G1 19〜25回 | **56.9〜59.5 MB / G1 15〜20回 / GenShen 最大 0.32 ms** | **ヒープ -10〜18%・GC回数 -21%・ロック idHash +50%** |
-| **GCP 隔離 Zen 4 Paper 1.21.4 8G G1（JEP 475 遅延バリア）** | 7.30 mspt / 最大 GC 184.5 ms | **6.86 mspt / 最大 GC 39.4 ms** | **MSPT -6.0%（最大 -29.4%）・C2 速度 +12.8%** |
-| **JEP 475 G1 遅延バリア C2 ウォームアップ＆参照書込性能** | 60.6 ms / 761〜872 M/s | **36.9〜45.9 ms / 938〜1,276 M/s** | **起動 -26〜36%・C2 +32〜34%・書込 +24〜46%** |
-| **GCP 隔離 Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1（`--lto --pgo`）** | 7.79 mspt / 最大 GC 200.8 ms | **7.18 mspt / 最大 GC 45.9 ms** | **MSPT -7.8%・GC累計 -65.1%（50 ms 未満！）** |
-| **GCP 隔離 Zen 4 Paper 1.21.4 8G GenZGC（`--lto --pgo`）** | 9.09 mspt / チャンク保存 1.52 s | **8.29 mspt（最大 11 µs）/ 1.08 s** | **MSPT -8.8%（直近10s -24.7%）・保存 -28.9%** |
-| **GCP 隔離 Zen 4 8T チャンク圧縮 / AES-CFB8 復号** | 48.0 / 323.1 MB/s | **326.0 / 2,451.7 MB/s** | **チャンク 6.79× / AES 復号 7.59×** |
-| **500 エントリ共有 Mod JAR 16T 読込**（ロックフリー `ZipFile`＋POSIX `pread64`） | 747.1 MB/s | **11,109.9 MB/s (Lin) / 11,756.5 (Win Multi)** | **14.87× 高速化（7.63× スケーリング）** |
-| **Post-Loop / PhaseCCP C2 Escape Analysis**（`-XX:+PostLoopEscapeAnalysis`） | 80〜1,536 B/op（33〜150 ns） | **`0.00 B/op`（0.86〜58.4 ns）** | **ヒープ割当 -100%・最大 38.7× 高速化** |
-| **GZIP 64 KB NBT ストリーミング**（8 KB 既定バッファ＋バッチ化） | 196.4 MB/s（512 B） | **425.1 MB/s (Win) / 710.7 (Lin)** | **`.dat`/`.mca` ストリーム 1.94× 以上高速化** |
-| **Windows `WaitOnAddress` セーフポイント嵐 p99 / 処理量** | 3,026.9 µs / 13.97M loops | **1,510.1 µs / 24.55M loops** | **p99 遅延 -50.1%、処理量 +75.7%** |
-| **16 スレッド競合 `ObjectMonitor`（`TrySpin` SMT バックオフ）** | 32.77 M ops/s | **49.69 M ops/s** | **競合スループット +51.6%** |
-| **AVX2 `Arrays.fill`（`OptimizeFill=true` 既定有効化）** | 7.95〜17.6 GB/s | **32.4〜121.3 GB/s** | **3.4×〜6.9× 高速化** |
-| **G1 JNI Critical ピン留め耐性（`-Xmx256m`）**（JEP 423） | **OOM 墜落**（`GCLocker` 21〜66 回） | **100% 完走（`GCLocker` 0 回）** | **`GCLocker` 起因 OOM を根絶** |
-| **`-XX:+DisableExplicitGC` Direct メモリ回収**（上限 32m で 160m 確保） | **OOM 墜落**（`exit 1`） | **100% 完走**（Win 9 ms / Lin 85 ms） | **Direct OOM 墜落を防止** |
+| **Paper 1.21.4 L1 標準高負荷**（1,024 ch・772 ent・8G） | 10s 6.9 ms / 最大 GC `96.6 ms` / SP 112 | **6.0 ms (`GenShen+COH`) / `38.7 ms` (`G1`) / SP 22 (`G1+COH`)** | **MSPT -13.0%・最大 GC -60%・SP -80%（`IC` 0）** |
+| **Paper 1.21.4 L3 ピーク SMP**（4,096 ch・2,349 ent・512 ホッパー） | Sprint 29.97 ms / 最大 GC `459.0 ms` / 保存 4.15 s | **27.23 ms (`GenShen+COH`) / `148.3 ms` (`G1`) / 保存 2.68 s** | **最大 TPS +10.1%・G1 フリーズ -68%・保存 -35%** |
+| **Paper 1.21.4 L4 過負荷**（4,096 ch・3,583 ent・1,024 ホッパー） | Sprint 107.80 ms / G1 `367.8 ms` / ZGC 停滞 2 回 | **102.53 ms (`G1`) / G1 `181.1 ms` / ZGC 停滞 `0` 回** | **TPS +5.1%・G1 フリーズ -51%・ZGC 停滞 -100%** |
+| **Paper 1.21.4 L5 極限**（6,400 ch・5,706 ent・1,536 ホッパー） | 保存 6.52 s / ZGC 停滞 62 回 (`13.8 s`) / SP 167 | **保存 3.94 s (`G1+COH`) / GenShen 停滞 `0` 回 (`最大 0.54 ms`) / SP 47** | **保存 -39.6%・ZGC 停滞 -85.5% (`62→9`)・SP -72%** |
+| **Paper 1.21.4 G1 `Merge Heap Roots`（`L1` → `L5`）** | 0.114 → 0.246 ms | **0.039 → 0.058 ms**（JEP 522） | **-66%〜-82%（最大 5.6× 高速化）** |
+| **8T Anvil 32KB チャンク圧縮＋展開**（`zlib-ng` + `libdeflate`） | 47.8 MB/s | **325.7 MB/s（`G1+COH`）** | **6.81× 高速化** |
+| **8T Netty `AES/CFB8` 4KB 復号 / 暗号化**（8-way AES-NI） | 332.3 / 322.0 MB/s | **2,467.9 / 503.2 MB/s** | **復号 7.43× / 暗号化 1.56×** |
+| **8T MC Tick 模擬 / `DirectByteBuffer` / NBT UTF** | 190.3 Mops (`64 B`) / 195.8 K/s / 28.8 M/s | **296.2 Mops (`24 B`) / 537.3 K/s / 51.5 M/s** | **Tick 1.56×（割当 -62.5%）/ DBB 2.74× / NBT 1.79×** |
+| **8T `RecursiveLock(d=8)+idHash`＆タイマージッタ（`20TPS`/`240Hz`）** | 33.10 Mops/s / +0.10 / +0.07 ms | **61.98 Mops/s（`COH`） / +0.03 / +0.02 ms** | **ロック 1.87× / ジッタ 3×〜3.5× 安定化** |
+| **JEP 522 8T クロスリージョン G1 書込バリア（`Field`/`Array`/`Copy64`）** | 1,744 / 2,006 / 15,742 M/s | **2,758 / 3,360 / 32,648 M/s（`COH`）** | **+58% / +68% / 2.07× 高速化** |
+| **JEP 475 + 522 C2 コンパイル速度＆56 クラスウォームアップ** | 36.0 KB/s / 60.4 ms | **61.1 KB/s / 46.3 ms（機械語 `55.7 KB`）** | **C2 速度 +69.6%・ウォームアップ -23.3%** |
+| **JDK 25 G1 Old 共有 `G1CardSet` リージョン RSet RAM（`-Xmx1G`）** | 定常 344 KB（ピーク 347 KB） | **定常 1.6 KB（ピーク 20 KB・Free `0 B`）** | **ピーク -94.3% / 定常 -99.5% 削減** |
+| **Zen 4 AVX-512 SIMD `Arrays.sort`（`int`/`long`/`double[100k]`）** | 5.63 / 5.37 / 6.83 ms | **0.84 / 1.29 / 1.34 ms** | **ソート 4.16×〜6.70× 高速化** |
+| **AVX2 `String.indexOf` / `arrays_hashcode` 8–31 / `MergeStores` BE** | 420〜830 ns / 4.5〜15.1 ns / 3.34 GB/s | **135〜278 ns / 3.06〜7.04 ns / 4.67 GB/s** | **indexOf 3.1× / 短配列ハッシュ 2.4× / BE +40%** |
+| **Windows 11 x64 ネイティブ `simdsort.dll`＆`OVERLAPPED ZipFile`** | ソート 5.83 / 5.32 / 3.72 ms | **0.88〜1.14 / 1.11 / 1.63 ms・6.06 GB/s `ZipFile`** | **Windows でも `int` 5.1×〜6.6×・`float` 4.79×・並列 2.28×** |
 
-2G / 4G / 8G ヒープ別の全計測表、Windows・Linux 横並び比較、トレードオフの解説、再現コマンドの詳細は **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** を参照してください。
+5 段階スケーリング全表、MSPT/TPS 解析、用途別 GC 選定ガイド、Windows 11 x64 検証および再現手順の詳細は **[docs/BENCHMARKS.ja.md](docs/BENCHMARKS.ja.md)** を参照してください。
 
 ---
 

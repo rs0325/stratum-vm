@@ -6,59 +6,34 @@
 
 Instead of relying on brittle 30-flag JVM startup scripts, Stratum VM combines HotSpot C2 JIT, G1 / Generational ZGC, locking, OS timer/scheduler, SIMD compression, AES-NI cryptography, NBT serialization, and NIO DirectByteBuffer improvements with a single ergonomic flag: **`-XX:StratumProfile=client`** or **`-XX:StratumProfile=server`**.
 
-> Full multi-environment benchmark & torture-test data: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
+> Full `v1.0.0` benchmark & verification report: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · [日本語版 (docs/BENCHMARKS.ja.md)](docs/BENCHMARKS.ja.md)
 > Upstream OpenJDK README & licensing: **[README.openjdk.md](README.openjdk.md)** · **[LICENSE](LICENSE)**
 
 ---
 
-## Highlights at a Glance
+## `v1.0.0` Benchmark Highlights
 
-Measured on **AMD Ryzen 7 5700X (8C/16T)** across **Windows 11 x64** (vs Eclipse Temurin `21.0.12`) and **Ubuntu 24.04 Linux x64** (vs Ubuntu OpenJDK `21.0.13`):
+Measured on **Stratum VM `v1.0.0`** (`--lto --pgo`) vs **Eclipse Temurin `21.0.13.1+2-LTS`** on isolated **Google Cloud `c3d-standard-8`** (AMD EPYC 9B14 Zen 4, 8 vCPUs, 31 GiB RAM) and natively on **Windows 11 x64** (AMD Ryzen 7 5700X):
 
-| Workload | Stock OpenJDK 21 | Stratum VM | Improvement |
+| Workload (`v1.0.0`) | Temurin `21.0.13.1` / Baseline | **Stratum VM `v1.0.0`** | Improvement |
 | :--- | ---: | ---: | ---: |
-| **Heavy Paper 1.21.4 Server** (1,024 chunks + 320 AI mobs + `randomTickSpeed=60`, 2G–8G) | 4.60–5.91 mspt | **3.95–4.53 mspt** | **up to -23.4% MSPT (+30.2% TPS)** |
-| **Paper 1.21.4 G1GC Total / Max STW Pause** (2G–8G, Win & Linux) | 487–754 ms / up to 60.6 ms | **286–445 ms / 24.2–36.1 ms** | **-34% to -43% GC time, 0 `GCLocker`** |
-| **Paper 1.21.4 GenZGC STW Pause** (2G–8G) | — | **0.017–0.025 ms p95** | **Sub-millisecond, 0 alloc stalls** |
-| **16T Anvil 32KB Chunk Compression Round-Trip** (`zlib-ng` + `libdeflate`) | 85.8 MB/s (Win) / 108.8 (Lin) | **512.5 MB/s (Win) / 452.5 (Lin)** | **4.16× – 5.97× faster** |
-| **16T Netty `AES/CFB8` 4KB Decrypt / Encrypt** (8-way AES-NI intrinsic) | 512.8 / 580.5 MB/s (Win) | **5,602.3 / 1,267.0 MB/s** | **10.92× Dec / 2.18× Enc** |
-| **16T MC Tick Sim** (4-Way Poly + `ReduceAllocationMerges` + `atan2` + AVX2 VarShift) | 226.1 Mops/s (`64 B/op`) | **549.3 Mops/s (`24 B/op`)** | **2.43× faster, -62.5% alloc** |
-| **16T `DirectByteBuffer` Off-Heap Churn** (`@Contended` + lazy `calloc`) | 105.9 K/s (Win) / 98.3 K/s (Lin) | **467.8 K/s (Win) / 249.4 K/s (Lin)** | **2.54× – 4.42× faster** |
-| **144 Hz / 240 Hz `parkNanos` Under CPU Load** (Windows 11) | +8.25 / +11.19 ms avg | **+0.18 / +0.33 ms avg** | **34× – 46× lower frame jitter** |
-| **Isolated GCP Zen 4 Paper 1.21.4 8G Tier D4 (JEP 522, `--lto --pgo`)** | 9.08 mspt / 188.8 ms max GC / 0.119 ms merge / 115 SP | **8.11–8.50 mspt / `36.8–38.3 ms` max GC / `0.036 ms` merge / `19` SP (`+COH`)** | **-80.5% max GC, -70% `Merge Heap Roots`, -83.5% SP, `7.99 s` boot** |
-| **5-Tier Paper 1.21.4 Scaling (`L1` 1k → `L5` 6.4k chunks, 5.7k entities, 1.5k hoppers)** | `459 ms` L3 G1 freeze / `62` L5 ZGC stalls (`13.8 s`) / `6.52 s` L5 save | **`148 ms` L3 G1 (-68%) / `0` GenShen stalls (`0.54 ms` max) / `3.94 s` L5 save** | **-66% to -82% G1 `Merge Roots`, -85.5% ZGC stalls, -40% `save-all`, 0 `ICBufferFull`** |
-| **JEP 522 8T Cross-Region G1 Write Barriers (`Field` / `Array` / `ArrayCopy`)** | 1,744 / 2,006 / 15,742 M/s | **2,758 / 3,360 / 32,648 M/s (COH)** | **+58% / +68% / 2.07× vs Temurin (+40%–73% vs pre-JEP 522)** |
-| **JEP 475 + 522 C2 Compile Speed & Barrier Code Size (`-XX:+CITime`)** | 36.0 KB/s / 69.2 KB (D3) | **61.1 KB/s / 55.7–56.1 KB** | **+69.6% C2 compile speed, -19.0% to -19.4% smaller C2 code** |
-| **JDK 25 G1 Old Shared `G1CardSet` Per-Region RSet RAM (`-Xmx1G`)** | 344 KB steady (347 KB peak) | **1.6 KB steady (20 KB peak, `0 B` free)** | **-94.3% peak / -99.5% steady per-region RSet RAM, -14.3% time** |
-| **Windows 11 x64 Native `simdsort.dll` (`int`/`float[100k]` & `parallelSort`)** | 5.83 / 5.32 / 3.72 ms | **0.88–1.14 / 1.11 / 1.63 ms** | **5.1×–6.6× `int`, 4.79× `float`, 2.28× `parallelSort` on Windows** |
-| **Isolated GCP Zen 4 Paper 1.21.4 8G Tier D3 (`--lto --pgo`)** | 121 SP (52 `ICBufferFull`) / 1.50 s save / 567 ms GC | **21 SP (`0` `ICBufferFull`) / `0.99 s` save / `0.31 ms` GenZGC+COH GC** | **-82.6% safepoints, -34–36% save, -99.95% GC** |
-| **Zen 4 AVX-512 SIMD `Arrays.sort` (`int`/`long`/`double[100k]`)** | 5.63 / 5.37 / 6.83 ms | **0.83 / 1.29 / 1.34 ms** | **4.16× – 6.78× faster sorting** |
-| **AVX2 `String.indexOf` / `arrays_hashcode` 8–31 / `MergeStores` BE** | 420–830 ns / 4.5–15.1 ns / 3.34 GB/s | **135–267 ns / 3.05–7.04 ns / 4.70 GB/s** | **3.1× indexOf / 2.4× short hash / +41% BE writes** |
-| **VEX-256 `VPCLMULQDQ` CRC32 (`UseAVX=2`) & Poly C2 `checkcast`** | 12.6–13.6 GB/s / 3.50 ns | **23.8–36.5 GB/s (Zen 4 / Win11) / 1.31 ns** | **2.0×–2.8× AVX2 CRC32 / 2.67× multi-iface cast** |
-| **C2 `Reference.clear` / 8T Secondary Supers / `Unsafe.setMemory`** | 15.1–17.8 ns / 8.48 ns / 11.75 ns | **0.49–1.72 ns / 2.68 ns / 3.13 ns** | **10–31× clear / 3.16× 8T supers / 3.75× setMem** |
-| **Isolated GCP Zen 4 Paper 1.21.4 8G Tier D1+D2 (`--lto --pgo`)** | 8.50 s / 1.49 s save / 61.0 MB CC / 588 ms GC | **8.09 s (`7.04 s` Done) / 1.03 s save / 49.5 MB CC / `2.45 ms` GenShen GC** | **-30.6% CodeCache vs v0.3, -30.9% save, -99.58% GC** |
-| **Staged `libdeflate` 32 KB Anvil / 64 KB NBT Streams** (Win & GCP) | 60.8–74.4 / 48.1–59.0 MB/s | **157.4–167.2 / 141.0–161.5 MB/s** | **2.12× – 3.36× faster chunk/NBT writes** |
-| **Netty `DirectByteBuffer` SWAR UTF-8 Decode / Encode** (Win & GCP) | 0.48–0.50 / 0.22–0.29 GB/s | **3.72–4.70 / 3.72–4.55 GB/s** | **7.75× – 16.9× faster Direct UTF-8** |
-| **16T Shared-JAR `STORED` / Win `OVERLAPPED` `DEFLATED`** | 969.5 (Lin) / 366.2 MB/s (Win) | **5,388.5 (Lin) / 1,785.8–7,735.1 MB/s (Win)** | **5.56× `STORED` / 4.88× Win `OVERLAPPED`** |
-| **NBT `DataInputStream` Direct Fast Paths & C2 `If-MinMax` Clamp** | 18.76–19.26 ns / 252.1 ms | **8.31–8.58 ns / 40.09 ms** | **2.25× NBT reads / 6.29× clamp SIMD** |
-| **Isolated GCP Zen 4 Paper 1.21.4 8G Tier C (`--lto --pgo`)** | 7.91 mspt / 583 ms GC / 34.1 KB/s C2 | **7.14 mspt (G1) / `64 µs` avg (GenShen+COH) / 58.8 KB/s C2** | **-9.7% MSPT, -99.65% GC, +72.7% C2** |
-| **Isolated GCP Zen 4 Paper 1.21.4 8G GenShenandoah (JEP 404)** | 7.08 mspt / 195.9 ms max GC | **6.79 mspt (`5.3 ms` 10s) / 0.79 ms max** | **Fastest MSPT (-11.7% 10s), -99.5% GC time** |
-| **JEP 450 Compact Object Headers (`+UseCompactObjectHeaders`)** | 66.6 MB (2M objs) / 19–25 G1 GCs | **56.9–59.5 MB / 15–20 G1 GCs / `0.32 ms` GenShen max** | **-10–18% heap, -21% GCs, +50% locked idHash** |
-| **Isolated GCP Zen 4 Paper 1.21.4 8G G1 (JEP 475 Late Barriers)** | 7.30 mspt / 184.5 ms max GC | **6.86 mspt / 39.4 ms max GC** | **-6.0% MSPT (-29.4% tail), +12.8% C2 speed** |
-| **JEP 475 G1 Late-Barrier C2 Warmup & Ref-Store Throughput** | 60.6 ms / 761–872 M/s | **36.9–45.9 ms / 938–1,276 M/s** | **-26–36% warmup, +32–34% C2, +24–46% stores** |
-| **Isolated GCP Zen 4 (`c3d-standard-8`) Paper 1.21.4 8G G1 (`--lto --pgo`)** | 7.79 mspt / 200.8 ms max GC | **7.18 mspt / 45.9 ms max GC** | **-7.8% MSPT, -65.1% GC sum (<50 ms!)** |
-| **Isolated GCP Zen 4 Paper 1.21.4 8G GenZGC (`--lto --pgo`)** | 9.09 mspt / 1.52 s chunk save | **8.29 mspt (11 µs max) / 1.08 s** | **-8.8% MSPT (-24.7% 10s), -28.9% save** |
-| **Isolated GCP Zen 4 8T Anvil Chunk / AES-CFB8 Decrypt** | 48.0 / 323.1 MB/s | **326.0 / 2,451.7 MB/s** | **6.79× Chunk / 7.59× AES Dec** |
-| **500-Entry Shared Mod JAR 16T Loading** (Lock-Free `ZipFile` + POSIX `pread64`) | 747.1 MB/s | **11,109.9 MB/s (Lin) / 11,756.5 (Win Multi)** | **14.87× faster (7.63× scaling)** |
-| **Post-Loop / PhaseCCP C2 Escape Analysis** (`-XX:+PostLoopEscapeAnalysis`) | 80–1,536 B/op (33–150 ns) | **`0.00 B/op` (0.86–58.4 ns)** | **-100% alloc, up to 38.7× faster** |
-| **GZIP 64 KB NBT Streaming** (8 KB default buffers + batched header/trailer) | 196.4 MB/s (512 B) | **425.1 MB/s (Win) / 710.7 (Lin)** | **1.94×+ faster `.dat`/`.mca` streams** |
-| **Windows `WaitOnAddress` Safepoint Storm p99 / Mutator Work** | 3,026.9 µs / 13.97M loops | **1,510.1 µs / 24.55M loops** | **-50.1% p99 tail, +75.7% work** |
-| **16T Contended `ObjectMonitor` (`TrySpin` SMT Backoff, Win)** | 32.77 M ops/s | **49.69 M ops/s** | **+51.6% contended throughput** |
-| **AVX2 `Arrays.fill` (`OptimizeFill=true` default)** | 7.95–17.6 GB/s | **32.4–121.3 GB/s** | **3.4× – 6.9× faster chunk clears** |
-| **G1 JNI Critical Pinning Torture (`-Xmx256m`)** (JEP 423) | **OOM crash** (21–66 `GCLocker` GCs) | **100% PASS (`0` `GCLocker` GCs)** | **Eliminates GCLocker OOMs** |
-| **`-XX:+DisableExplicitGC` Direct Memory Reclaim** (`32m` limit, `160m` alloc) | **OOM crash** (`exit 1`) | **100% PASS** (`9 ms` Win / `85 ms` Lin) | **Prevents spurious Direct OOMs** |
+| **Paper 1.21.4 L1 Standard Heavy** (1,024 ch, 772 ent, 8G) | 6.9 ms 10s / `96.6 ms` max GC / 112 SP | **6.0 ms (`GenShen+COH`) / `38.7 ms` (`G1`) / 22 SP (`G1+COH`)** | **-13.0% MSPT, -60% max GC, -80% SP (`0` IC)** |
+| **Paper 1.21.4 L3 Peak SMP** (4,096 ch, 2,349 ent, 512 hoppers) | 29.97 ms sprint / `459.0 ms` max GC / 4.15 s save | **27.23 ms (`GenShen+COH`) / `148.3 ms` (`G1`) / 2.68 s save** | **+10.1% Max TPS, -68% G1 freeze, -35% save** |
+| **Paper 1.21.4 L4 Overload** (4,096 ch, 3,583 ent, 1,024 hoppers) | 107.80 ms sprint / `367.8 ms` G1 / 2 ZGC stalls | **102.53 ms (`G1`) / `181.1 ms` G1 / `0` ZGC stalls** | **+5.1% TPS, -51% G1 freeze, -100% ZGC stalls** |
+| **Paper 1.21.4 L5 Extreme** (6,400 ch, 5,706 ent, 1,536 hoppers) | 6.52 s save / 62 ZGC stalls (`13.8 s`) / 167 SP | **3.94 s save (`G1+COH`) / `0` GenShen stalls (`0.54 ms` max) / 47 SP** | **-39.6% save, -85.5% ZGC stalls (`62→9`), -72% SP** |
+| **Paper 1.21.4 G1 `Merge Heap Roots` (`L1` → `L5`)** | 0.114 → 0.246 ms | **0.039 → 0.058 ms** (JEP 522) | **-66% to -82% (up to 5.6× faster)** |
+| **8T Anvil 32KB Chunk Round-Trip** (`zlib-ng` + `libdeflate`) | 47.8 MB/s | **325.7 MB/s (`G1+COH`)** | **6.81× faster** |
+| **8T Netty `AES/CFB8` 4KB Decrypt / Encrypt** (8-way AES-NI) | 332.3 / 322.0 MB/s | **2,467.9 / 503.2 MB/s** | **7.43× Dec / 1.56× Enc** |
+| **8T MC Tick Sim / `DirectByteBuffer` / NBT UTF** | 190.3 Mops (`64 B`) / 195.8 K/s / 28.8 M/s | **296.2 Mops (`24 B`) / 537.3 K/s / 51.5 M/s** | **1.56× Tick (-62.5% alloc) / 2.74× DBB / 1.79× NBT** |
+| **8T `RecursiveLock(d=8)+idHash` & Timer Jitter (`20TPS`/`240Hz`)** | 33.10 Mops/s / +0.10 / +0.07 ms | **61.98 Mops/s (`COH`) / +0.03 / +0.02 ms** | **1.87× lock+idHash / 3×–3.5× tighter jitter** |
+| **JEP 522 8T Cross-Region G1 Write Barriers (`Field`/`Array`/`Copy64`)** | 1,744 / 2,006 / 15,742 M/s | **2,758 / 3,360 / 32,648 M/s (`COH`)** | **+58% / +68% / 2.07× faster** |
+| **JEP 475 + 522 C2 Compile Speed & 56-Class Warmup (`-XX:+CITime`)** | 36.0 KB/s / 60.4 ms | **61.1 KB/s / 46.3 ms (`55.7 KB` code)** | **+69.6% C2 speed, -23.3% warmup** |
+| **JDK 25 G1 Old Shared `G1CardSet` Per-Region RSet RAM (`-Xmx1G`)** | 344 KB steady (347 KB peak) | **1.6 KB steady (20 KB peak, `0 B` free)** | **-94.3% peak / -99.5% steady RSet RAM** |
+| **Zen 4 AVX-512 SIMD `Arrays.sort` (`int`/`long`/`double[100k]`)** | 5.63 / 5.37 / 6.83 ms | **0.84 / 1.29 / 1.34 ms** | **4.16× – 6.70× faster sorting** |
+| **AVX2 `String.indexOf` / `arrays_hashcode` 8–31 / `MergeStores` BE** | 420–830 ns / 4.5–15.1 ns / 3.34 GB/s | **135–278 ns / 3.06–7.04 ns / 4.67 GB/s** | **3.1× indexOf / 2.4× short hash / +40% BE** |
+| **Windows 11 x64 Native `simdsort.dll` & `OVERLAPPED` `ZipFile`** | 5.83 / 5.32 / 3.72 ms sort | **0.88–1.14 / 1.11 / 1.63 ms · 6.06 GB/s `ZipFile`** | **5.1×–6.6× `int`, 4.79× `float`, 2.28× `parallelSort`** |
 
-See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full tables across 2G / 4G / 8G heaps, Windows & Linux side-by-side results, trade-off notes, and reproduction steps.
+See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full `L1`–`L5` scaling tables, MSPT/TPS analysis, GC selection guide, Windows 11 x64 verification, and reproduction steps.
 
 ---
 
