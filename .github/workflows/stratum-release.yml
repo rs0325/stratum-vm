@@ -212,9 +212,13 @@ jobs:
           if [[ "${{ matrix.platform }}" == "windows-x64" ]]; then
             JAVA="${JDK_DIR}/bin/java.exe"
             JAVAC="${JDK_DIR}/bin/javac.exe"
+            test -f "${JDK_DIR}/bin/simdsort.dll"
+            ls -lh "${JDK_DIR}/bin/simdsort.dll"
           else
             JAVA="${JDK_DIR}/bin/java"
             JAVAC="${JDK_DIR}/bin/javac"
+            test -f "${JDK_DIR}/lib/libsimdsort.so"
+            ls -lh "${JDK_DIR}/lib/libsimdsort.so"
           fi
 
           echo "=== [1/6] java -version ==="
@@ -310,6 +314,34 @@ jobs:
                       if (!s.equals(got)) {
                           throw new AssertionError("UTF mismatch: " + s + " != " + got);
                       }
+                  }
+                  // 4. SIMD Arrays.sort (libsimdsort.so / simdsort.dll)
+                  int[] arr = new int[8192];
+                  Random rng = new Random(12345);
+                  for (int i = 0; i < arr.length; i++) arr[i] = rng.nextInt();
+                  Arrays.sort(arr);
+                  for (int i = 1; i < arr.length; i++) {
+                      if (arr[i - 1] > arr[i]) throw new AssertionError("SIMD int sort order mismatch");
+                  }
+                  float[] farr = new float[4096];
+                  for (int i = 0; i < farr.length; i++) farr[i] = (i % 97 == 0) ? -0.0f : (rng.nextFloat() - 0.5f) * 1000f;
+                  Arrays.sort(farr);
+                  for (int i = 1; i < farr.length; i++) {
+                      if (Float.compare(farr[i - 1], farr[i]) > 0) throw new AssertionError("SIMD float sort order mismatch");
+                  }
+
+                  // 5. Cross-region G1 reference store smoke (JEP 522 / JEP 475)
+                  Object[][] oldGrid = new Object[128][512];
+                  for (int r = 0; r < 8; r++) {
+                      for (int i = 0; i < oldGrid.length; i++) {
+                          Object[] row = oldGrid[i];
+                          for (int j = 0; j < row.length; j++) {
+                              row[j] = Integer.valueOf(r * 100000 + i * 512 + j);
+                          }
+                      }
+                  }
+                  if (!Integer.valueOf(7 * 100000 + 127 * 512 + 511).equals(oldGrid[127][511])) {
+                      throw new AssertionError("Cross-region ref store mismatch");
                   }
                   System.out.println("StratumSmoke: ALL CHECKS PASSED");
               }

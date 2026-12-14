@@ -733,6 +733,25 @@ Each run executes: Boot → 10 s warmup → **28 s sustained real-time `/mspt` +
 | **Stratum GenZGC + COH** | 11.83 s | 222.12 ms | `175.6 / 170.5 / 1939.0` | 13.25 | 218.97 ms (`4.6 TPS`, **-7.0%**) | 4.53 s | 107 / **`0.025`** / **`0.95 ms`** | — | 114 (`0`) | **1,430 MB (-47%)** | **9 (-85.5%)** *(5.50 s)* |
 | **Stratum GenShen + COH** | 9.31 s | 220.79 ms | `176.6 / 208.1 / 2023.0` | 13.31 | 213.74 ms (`4.7 TPS`) | 4.47 s | 93 / **`0.541`** / **`11.88 ms (-99.4%)`** | — | 98 (`0`) | 1,815 MB | **0 (-100%)** |
 
+#### 17.2.1 Cross-Tier MSPT & Effective / Max Sustainable TPS Summary (`L1`–`L5`)
+
+Because PaperMC's `/tps` `1m` counter is a 60-second exponential moving average initialized at `20.0` (which still decays through `13–14 TPS` during a 28-second overload window on `L4`–`L5`), the table below summarizes **Steady `10s` MSPT**, **Instantaneous Effective TPS** (`min(20.0, 1000 / MSPT)`), and **Uncapped Max Sustainable TPS** (`1000 / sprint_mspt`) side by side against same-GC Temurin 21 baselines:
+
+| Tier | Metric | Temurin G1 | Temurin GenZGC | Best Stratum Config | vs Same-GC Temurin |
+| :--- | :--- | ---: | ---: | :--- | :--- |
+| **L1** *(1k ch / 772 ent)* | Steady `10s` MSPT / Eff. TPS | `6.9 ms` (`20.0 TPS`) | `9.5 ms` (`20.0 TPS`) | **GenShen+COH `6.0 ms`** (`G1` / `ZGC+COH` `6.6 ms`) | **-13.0%** vs G1 / **-30.5%** vs GenZGC |
+| | Sprint MSPT / Max TPS | `4.79 ms` (`208.8 TPS`) | `5.59 ms` (`178.9 TPS`) | **G1+COH `4.62 ms` (`216.5 TPS`)** | **+3.7% Max TPS** (`ZGC+COH` `-0.4%` parity) |
+| **L2** *(2.3k ch / 1.4k ent)* | Steady `10s` MSPT / Eff. TPS | `13.5 ms` (`20.0 TPS`) | `18.6 ms` (`20.0 TPS`) | **G1+COH `13.0 ms`** (`ZGC+COH` `14.2 ms`) | **-3.7%** vs G1 / **-23.7%** vs GenZGC |
+| | Sprint MSPT / Max TPS | `11.31 ms` (`88.4 TPS`) | `13.83 ms` (`72.3 TPS`) | **G1+COH `11.09 ms` (`90.2 TPS`)** | **+2.0% Max TPS** / **+8.3% ZGC** (`78.3 TPS`) |
+| **L3** *(4.1k ch / 2.3k ent)* | Steady `10s` MSPT / Eff. TPS | `31.6 ms` (`20.0 TPS`) | `30.9 ms` (`20.0 TPS`) | **GenShen+COH `28.5 ms`** (`G1+COH` `29.6 ms`) | **-9.8%** vs G1 (`G1+COH` `-6.3%`) |
+| | Sprint MSPT / Max TPS | `29.97 ms` (`33.4 TPS`) | `28.99 ms` (`34.5 TPS`) | **GenShen+COH `27.23 ms` (`36.7 TPS`)** | **+10.1% Max TPS** (`G1+COH` `+5.3%`; `ZGC+COH` `-7.7%`) |
+| **L4** *(4.1k ch / 3.6k ent)* | Steady `10s` MSPT / Eff. TPS | `121.3 ms` (`8.2 TPS`) | `163.0 ms` (`6.1 TPS`) | **G1 `114.9 ms` (`8.7 TPS`)** (`G1+COH` `116.9 ms`) | **+5.6% Eff. TPS** / **-4.2%** vs GenZGC (`156.2 ms`) |
+| | Sprint MSPT / Eff. TPS | `107.80 ms` (`9.3 TPS`) | `117.33 ms` (`8.5 TPS`) | **G1 `102.53 ms` (`9.8 TPS`)** (`G1+COH` `9.6 TPS`) | **+5.1% Overload TPS** / **+3.7% ZGC** (`8.8 TPS`) |
+| **L5** *(6.4k ch / 5.7k ent)* | Steady `10s` MSPT / Eff. TPS | `177.1 ms` (`5.6 TPS`) | `176.2 ms` (`5.7 TPS`) | All configs `175.6–177.4 ms` (`5.6–5.7 TPS`) | Parity in steady avg; max spike cut (`1,393→1,311 ms`, ZGC `2,310→1,939 ms`) |
+| | Sprint MSPT / Eff. TPS | `210.09 ms` (`4.8 TPS`) | `235.38 ms` (`4.2 TPS`) | **G1 `205.44 ms` (`4.9 TPS`)** (`ZGC+COH` `218.97 ms`) | **+2.3% Overload TPS** / **+7.5% ZGC** (`GenShen` `+10.1%` vs Temurin ZGC) |
+
+> **Why MSPT/TPS gains narrow at `L4`–`L5` while GC/Save/Stall gains widen:** At `100–210 mspt`, runtime becomes overwhelmingly memory-latency bound inside Minecraft's single-threaded O(N²) entity AABB collision & Villager Brain/POI pointer chasing. Stratum still wins every tier's fastest tick throughput (`+2.0%` to `+10.1%` Max TPS vs Temurin G1, `+3.7%` to `+8.3%` vs Temurin GenZGC on `L2`/`L4`/`L5`), while its largest player-visible impact under heavy load is eliminating multi-hundred-ms GC freezes (`-51%` to `-68%`), eliminating ZGC stalls (`-85.5%` to `-100%`), slashing autosave freezes (`-40%`), and eliminating `ICBufferFull` safepoints (`0` vs `39–57`).
+
 ### 17.3 Key Scaling Insights (`L1` → `L5`)
 
 > - **JEP 522 G1 `Merge Heap Roots` Scales Flatly Across 6.25× Chunks & 7.4× Entities:** While Temurin 21's G1 `Merge Heap Roots` swells `+116%` from `0.114 ms` (`L1`) to `0.246 ms` (`L5`), **Stratum Tier D4 (JEP 522) stays flat at `0.039–0.058 ms`** across every single tier (**`2.9×` to `5.6×` faster**, cutting root-merging overhead by **-66% to -82%**!).
