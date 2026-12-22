@@ -185,21 +185,38 @@ ifeq ($(ENABLE_FALLBACK_LINKER), true)
   TARGETS += $(BUILD_LIBFALLBACKLINKER)
 endif
 
-ifeq ($(call isTargetOs, linux)+$(call isTargetCpu, x86_64)+$(INCLUDE_COMPILER2)+$(filter $(TOOLCHAIN_TYPE), gcc), true+true+true+gcc)
-  ##############################################################################
-  ## Build libsimdsort
-  ##############################################################################
+ifeq ($(call isTargetCpu, x86_64)+$(INCLUDE_COMPILER2), true+true)
+  ifneq ($(filter linux+gcc windows+microsoft, $(OPENJDK_TARGET_OS)+$(TOOLCHAIN_TYPE)), )
+    ############################################################################
+    ## Build libsimdsort (Linux x86_64 GCC / Windows x86_64 MSVC + C2)
+    ############################################################################
 
-  $(eval $(call SetupJdkLibrary, BUILD_LIBSIMD_SORT, \
-      NAME := simdsort, \
-      LINK_TYPE := C++, \
-      OPTIMIZATION := HIGH, \
-      CXXFLAGS := -std=c++17, \
-      DISABLED_WARNINGS_gcc := unused-variable, \
-      LIBS_linux := $(LIBDL) $(LIBM), \
-  ))
+    ifeq ($(TOOLCHAIN_TYPE), microsoft)
+      SIMDSORT_CXXFLAGS_FILTER_OUT := -std:c++14
+      SIMDSORT_CXXFLAGS := -std:c++17
+      SIMDSORT_AVX2_CXXFLAGS := -arch:AVX2
+      SIMDSORT_AVX512_CXXFLAGS := -arch:AVX512
+    else
+      SIMDSORT_CXXFLAGS_FILTER_OUT := -std=c++14
+      SIMDSORT_CXXFLAGS := -std=c++17
+      SIMDSORT_AVX2_CXXFLAGS :=
+      SIMDSORT_AVX512_CXXFLAGS :=
+    endif
 
-  TARGETS += $(BUILD_LIBSIMD_SORT)
+    $(eval $(call SetupJdkLibrary, BUILD_LIBSIMD_SORT, \
+        NAME := simdsort, \
+        LINK_TYPE := C++, \
+        OPTIMIZATION := HIGHEST, \
+        CXXFLAGS_FILTER_OUT := $(SIMDSORT_CXXFLAGS_FILTER_OUT), \
+        CXXFLAGS := $(SIMDSORT_CXXFLAGS), \
+        avx2-x86_64-qsort.cpp_CXXFLAGS := $(SIMDSORT_AVX2_CXXFLAGS), \
+        avx512-x86_64-qsort.cpp_CXXFLAGS := $(SIMDSORT_AVX512_CXXFLAGS), \
+        DISABLED_WARNINGS_gcc := unused-variable, \
+        LIBS_linux := $(LIBDL) $(LIBM), \
+    ))
+
+    TARGETS += $(BUILD_LIBSIMD_SORT)
+  endif
 endif
 
 ################################################################################

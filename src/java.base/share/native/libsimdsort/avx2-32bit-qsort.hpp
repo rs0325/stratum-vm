@@ -50,11 +50,11 @@
 template <typename vtype, typename reg_t = typename vtype::reg_t>
 X86_SIMD_SORT_INLINE reg_t sort_ymm_32bit(reg_t ymm) {
     const typename vtype::opmask_t oxAA = _mm256_set_epi32(
-        0xFFFFFFFF, 0, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0);
+        -1, 0, -1, 0, -1, 0, -1, 0);
     const typename vtype::opmask_t oxCC = _mm256_set_epi32(
-        0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0);
+        -1, -1, 0, 0, -1, -1, 0, 0);
     const typename vtype::opmask_t oxF0 = _mm256_set_epi32(
-        0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0, 0, 0);
+        -1, -1, -1, -1, 0, 0, 0, 0);
 
     const typename vtype::ymmi_t rev_index = vtype::seti(NETWORK_32BIT_AVX2_2);
     ymm = cmp_merge<vtype>(
@@ -96,7 +96,7 @@ struct avx2_vector<int32_t> {
     }  // TODO: this should broadcast bits as is?
     static opmask_t get_partial_loadmask(uint64_t num_to_read) {
         auto mask = ((0x1ull << num_to_read) - 0x1ull);
-        return convert_int_to_avx2_mask(mask);
+        return convert_int_to_avx2_mask(static_cast<int32_t>(mask));
     }
     static ymmi_t seti(int v1, int v2, int v3, int v4, int v5, int v6, int v7,
                        int v8) {
@@ -116,7 +116,7 @@ struct avx2_vector<int32_t> {
     template <int scale>
     static reg_t mask_i64gather(reg_t src, opmask_t mask, __m256i index,
                                 void const *base) {
-        return _mm256_mask_i32gather_epi32(src, base, index, mask, scale);
+        return _mm256_mask_i32gather_epi32(src, (int const *)base, index, mask, scale);
     }
     template <int scale>
     static reg_t i64gather(__m256i index, void const *base) {
@@ -221,7 +221,7 @@ struct avx2_vector<float> {
     }
     static opmask_t get_partial_loadmask(uint64_t num_to_read) {
         auto mask = ((0x1ull << num_to_read) - 0x1ull);
-        return convert_int_to_avx2_mask(mask);
+        return convert_int_to_avx2_mask(static_cast<int32_t>(mask));
     }
     static int32_t convert_mask_to_int(opmask_t mask) {
         return convert_avx2_mask_to_int(mask);
@@ -237,9 +237,8 @@ struct avx2_vector<float> {
     template <int scale>
     static reg_t mask_i64gather(reg_t src, opmask_t mask, __m256i index,
                                 void const *base) {
-        return _mm256_mask_i32gather_ps(src, base, index,
+        return _mm256_mask_i32gather_ps(src, (float const *)base, index,
                                         _mm256_castsi256_ps(mask), scale);
-        ;
     }
     template <int scale>
     static reg_t i64gather(__m256i index, void const *base) {
@@ -331,7 +330,7 @@ struct avx2_32bit_swizzle_ops {
         if constexpr (scale == 2) {
             return swap_n<vtype, 2>(reg);
         } else if constexpr (scale == 4) {
-            constexpr uint64_t mask = 0b00011011;
+            constexpr int mask = 0b00011011;
             __m256 vf = _mm256_castsi256_ps(v);
             vf = _mm256_permute_ps(vf, mask);
             v = _mm256_castps_si256(vf);

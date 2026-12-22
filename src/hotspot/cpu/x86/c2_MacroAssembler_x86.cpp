@@ -3487,16 +3487,15 @@ void C2_MacroAssembler::arrays_hashcode_elload(Register dst, Address src, BasicT
   }
 }
 
-void C2_MacroAssembler::arrays_hashcode_elvload(XMMRegister dst, Address src, BasicType eltype) {
-  load_vector(eltype, dst, src, arrays_hashcode_elsize(eltype) * 8);
+void C2_MacroAssembler::arrays_hashcode_elvload(XMMRegister dst, Address src, BasicType eltype, int num_elems) {
+  load_vector(eltype, dst, src, arrays_hashcode_elsize(eltype) * num_elems);
 }
 
-void C2_MacroAssembler::arrays_hashcode_elvload(XMMRegister dst, AddressLiteral src, BasicType eltype) {
-  load_vector(eltype, dst, src, arrays_hashcode_elsize(eltype) * 8);
+void C2_MacroAssembler::arrays_hashcode_elvload(XMMRegister dst, AddressLiteral src, BasicType eltype, int num_elems) {
+  load_vector(eltype, dst, src, arrays_hashcode_elsize(eltype) * num_elems);
 }
 
-void C2_MacroAssembler::arrays_hashcode_elvcast(XMMRegister dst, BasicType eltype) {
-  const int vlen = Assembler::AVX_256bit;
+void C2_MacroAssembler::arrays_hashcode_elvcast(XMMRegister dst, BasicType eltype, int vlen) {
   switch (eltype) {
   case T_BOOLEAN: vector_unsigned_cast(dst, dst, vlen, T_BYTE, T_INT);  break;
   case T_BYTE:      vector_signed_cast(dst, dst, vlen, T_BYTE, T_INT);  break;
@@ -3521,9 +3520,9 @@ void C2_MacroAssembler::arrays_hashcode(Register ary1, Register cnt1, Register r
   assert_different_registers(ary1, cnt1, result, index, tmp2, tmp3);
   assert_different_registers(vnext, vcoef0, vcoef1, vcoef2, vcoef3, vresult0, vresult1, vresult2, vresult3, vtmp0, vtmp1, vtmp2, vtmp3);
 
-  Label SHORT_UNROLLED_BEGIN, SHORT_UNROLLED_LOOP_BEGIN,
+  Label VECTOR_16_CHECK, VECTOR_8_CHECK,
+        SHORT_UNROLLED_BEGIN, SHORT_UNROLLED_LOOP_BEGIN,
         SHORT_UNROLLED_LOOP_EXIT,
-        UNROLLED_SCALAR_LOOP_BEGIN, UNROLLED_SCALAR_SKIP, UNROLLED_SCALAR_RESUME,
         UNROLLED_VECTOR_LOOP_BEGIN,
         END;
   switch (eltype) {
@@ -3535,7 +3534,7 @@ void C2_MacroAssembler::arrays_hashcode(Register ary1, Register cnt1, Register r
   default:        BLOCK_COMMENT("arrays_hashcode {");                break;
   }
 
-  // For "renaming" for readibility of the code
+  // For "renaming" for readability of the code
   const XMMRegister vcoef[] = { vcoef0, vcoef1, vcoef2, vcoef3 },
                     vresult[] = { vresult0, vresult1, vresult2, vresult3 },
                     vtmp[] = { vtmp0, vtmp1, vtmp2, vtmp3 };
@@ -3543,17 +3542,20 @@ void C2_MacroAssembler::arrays_hashcode(Register ary1, Register cnt1, Register r
   const int elsize = arrays_hashcode_elsize(eltype);
 
   /*
-    if (cnt1 >= 2) {
-      if (cnt1 >= 32) {
-        UNROLLED VECTOR LOOP
-      }
-      UNROLLED SCALAR LOOP
+    if (cnt1 >= 32) {
+      UNROLLED 32-ELEMENT AVX2 VECTOR LOOP
     }
-    SINGLE SCALAR
+    if (cnt1 >= 16) {
+      16-ELEMENT AVX-512 / AVX2 VECTOR BLOCK
+    }
+    if (cnt1 >= 8) {
+      8-ELEMENT AVX2 VECTOR BLOCK
+    }
+    UNROLLED 2-ELEMENT SCALAR LOOP + SINGLE SCALAR TAIL
    */
 
   cmpl(cnt1, 32);
-  jcc(Assembler::less, SHORT_UNROLLED_BEGIN);
+  jcc(Assembler::less, VECTOR_16_CHECK);
 
   // cnt1 >= 32 && generate_vectorized_loop
   xorl(index, index);
@@ -3606,13 +3608,64 @@ void C2_MacroAssembler::arrays_hashcode(Register ary1, Register cnt1, Register r
     arrays_hashcode_elvload(vcoef[idx], Address(tmp2, 0), T_INT);
     vpmulld(vresult[idx], vresult[idx], vcoef[idx], Assembler::AVX_256bit);
   }
-  // result += vresult.reduceLanes(ADD);
-  for (int idx = 0; idx < 4; idx++) {
-    reduceI(Op_AddReductionVI, 256/(sizeof(jint) * 8), result, result, vresult[idx], vtmp[(idx * 2 + 0) % 4], vtmp[(idx * 2 + 1) % 4]);
+  // Sum all 4 vector accumulators into vresult[0] and perform a single horizontal reduction
+  vpaddd(vresult[0], vresult[0], vresult[1], Assembler::AVX_256bit);
+  vpaddd(vresult[2], vresult[2], vresult[3], Assembler::AVX_256bit);
+  vpaddd(vresult[0], vresult[0], vresult[2], Assembler::AVX_256bit);
+  reduceI(Op_AddReductionVI, 8, result, result, vresult[0], vtmp[0], vtmp[1]);
+
+  // 16-element SIMD block (handles 16..31 directly and 32+ remainders)
+  bind(VECTOR_16_CHECK);
+  cmpl(cnt1, 16);
+  jcc(Assembler::less, VECTOR_8_CHECK);
+
+  // powers_of_31[16] = 31^16, powers_of_31[17..32] = 31^15..31^0
+  lea(tmp2, ExternalAddress(StubRoutines::x86::arrays_hashcode_powers_of_31() + (16 * sizeof(jint))));
+  movl(tmp3, Address(tmp2, 0));
+  imull(result, tmp3);
+
+#ifdef _LP64
+  if (UseAVX > 2 && MaxVectorSize >= 64 && VM_Version::avx3_threshold() == 0 && VM_Version::supports_evex()) {
+    arrays_hashcode_elvload(vtmp[0], Address(ary1, 0), eltype, 16);
+    arrays_hashcode_elvcast(vtmp[0], eltype, Assembler::AVX_512bit);
+    arrays_hashcode_elvload(vcoef[0], Address(tmp2, 1 * sizeof(jint)), T_INT, 16);
+    vpmulld(vresult[0], vtmp[0], vcoef[0], Assembler::AVX_512bit);
+    reduceI(Op_AddReductionVI, 16, result, result, vresult[0], vtmp[1], vtmp[2]);
+  } else
+#endif
+  {
+    arrays_hashcode_elvload(vtmp[0], Address(ary1, 0), eltype);
+    arrays_hashcode_elvload(vtmp[1], Address(ary1, 8 * elsize), eltype);
+    arrays_hashcode_elvcast(vtmp[0], eltype);
+    arrays_hashcode_elvcast(vtmp[1], eltype);
+    arrays_hashcode_elvload(vcoef[0], Address(tmp2, 1 * sizeof(jint)), T_INT);
+    arrays_hashcode_elvload(vcoef[1], Address(tmp2, 9 * sizeof(jint)), T_INT);
+    vpmulld(vresult[0], vtmp[0], vcoef[0], Assembler::AVX_256bit);
+    vpmulld(vresult[1], vtmp[1], vcoef[1], Assembler::AVX_256bit);
+    vpaddd(vresult[0], vresult[0], vresult[1], Assembler::AVX_256bit);
+    reduceI(Op_AddReductionVI, 8, result, result, vresult[0], vtmp[2], vtmp[3]);
   }
+  addptr(ary1, 16 * elsize);
+  subl(cnt1, 16);
 
-  // } else if (cnt1 < 32) {
+  // 8-element AVX2 SIMD block (handles 8..15 directly and 24..31 / 32+ remainders)
+  bind(VECTOR_8_CHECK);
+  cmpl(cnt1, 8);
+  jcc(Assembler::less, SHORT_UNROLLED_BEGIN);
 
+  // powers_of_31[24] = 31^8, powers_of_31[25..32] = 31^7..31^0
+  lea(tmp2, ExternalAddress(StubRoutines::x86::arrays_hashcode_powers_of_31() + (24 * sizeof(jint))));
+  movl(tmp3, Address(tmp2, 0));
+  imull(result, tmp3);
+  arrays_hashcode_elvload(vtmp[0], Address(ary1, 0), eltype);
+  arrays_hashcode_elvcast(vtmp[0], eltype);
+  arrays_hashcode_elvload(vcoef[0], Address(tmp2, 1 * sizeof(jint)), T_INT);
+  vpmulld(vresult[0], vtmp[0], vcoef[0], Assembler::AVX_256bit);
+  reduceI(Op_AddReductionVI, 8, result, result, vresult[0], vtmp[1], vtmp[2]);
+  addptr(ary1, 8 * elsize);
+  subl(cnt1, 8);
+
+  // Remaining 0..7 elements handled by 2-way unrolled scalar loop
   bind(SHORT_UNROLLED_BEGIN);
   // int i = 1;
   movl(index, 1);
