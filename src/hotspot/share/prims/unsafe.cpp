@@ -28,11 +28,17 @@
 #include "classfile/javaClasses.inline.hpp"
 #include "classfile/systemDictionary.hpp"
 #include "classfile/vmSymbols.hpp"
+#include "gc/shared/collectedHeap.hpp"
+#include "gc/shared/gcCause.hpp"
+#include "gc/shared/gc_globals.hpp"
 #include "jfr/jfrEvents.hpp"
 #include "jni.h"
 #include "jvm.h"
 #include "memory/allocation.inline.hpp"
 #include "memory/resourceArea.hpp"
+#include "memory/universe.hpp"
+#include "nmt/memTracker.inline.hpp"
+#include "nmt/nmtPreInit.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/fieldStreams.inline.hpp"
 #include "oops/instanceKlass.inline.hpp"
@@ -60,6 +66,7 @@
 #include "utilities/copy.hpp"
 #include "utilities/dtrace.hpp"
 #include "utilities/macros.hpp"
+#include "utilities/permitForbiddenFunctions.hpp"
 
 /**
  * Implementation of the jdk.internal.misc.Unsafe class
@@ -365,6 +372,65 @@ UNSAFE_LEAF(jlong, Unsafe_AllocateMemory0(JNIEnv *env, jobject unsafe, jlong siz
   void* x = os::malloc(sz, mtOther);
 
   return addr_to_java(x);
+} UNSAFE_END
+
+static void* allocate_zeroed_memory(size_t size, MemTag mem_tag, const NativeCallStack& stack) {
+  // Special handling for NMT preinit phase before arguments are parsed.
+  void* rc = nullptr;
+  if (NMTPreInit::handle_malloc(&rc, size)) {
+    if (rc != nullptr && size > 0) {
+      ::memset(rc, 0, size);
+    }
+    return rc;
+  }
+
+  // Unify calloc(0) behavior with os::malloc(0).
+  size = MAX2((size_t)1, size);
+
+  // Observe MallocLimit.
+  if (MemTracker::check_exceeds_limit(size, mem_tag)) {
+    return nullptr;
+  }
+
+  const size_t outer_size = size + MemTracker::overhead_per_malloc();
+
+  // Check for overflow.
+  if (outer_size < size) {
+    return nullptr;
+  }
+
+  void* const outer_ptr = permit_forbidden_function::calloc(1, outer_size);
+  if (outer_ptr == nullptr) {
+    return nullptr;
+  }
+
+  return MemTracker::record_malloc((address)outer_ptr, size, mem_tag, stack);
+}
+
+UNSAFE_LEAF(jlong, Unsafe_AllocateMemoryZeroed0(JNIEnv *env, jobject unsafe, jlong size)) {
+  size_t sz = (size_t)size;
+
+  assert(is_aligned(sz, HeapWordSize), "sz not aligned");
+
+  void* x = allocate_zeroed_memory(sz, mtOther, CALLER_PC);
+
+  return addr_to_java(x);
+} UNSAFE_END
+
+UNSAFE_ENTRY(jboolean, Unsafe_TryCollectDirectMemory0(JNIEnv *env, jobject unsafe)) {
+  if (!DisableExplicitGC) {
+    return false;
+  }
+  EventSystemGC event;
+  event.set_invokedConcurrent(ExplicitGCInvokesConcurrent);
+  // Shenandoah ignores GCCause::_java_lang_system_gc internally when DisableExplicitGC
+  // is set; use _codecache_GC_aggressive on Shenandoah so direct-memory reclamation
+  // still runs a full cycle while normal user System.gc() calls remain disabled.
+  GCCause::Cause cause = UseShenandoahGC ? GCCause::_codecache_GC_aggressive
+                                         : GCCause::_java_lang_system_gc;
+  Universe::heap()->collect(cause);
+  event.commit();
+  return true;
 } UNSAFE_END
 
 UNSAFE_LEAF(jlong, Unsafe_ReallocateMemory0(JNIEnv *env, jobject unsafe, jlong addr, jlong size)) {
@@ -878,6 +944,8 @@ static JNINativeMethod jdk_internal_misc_Unsafe_methods[] = {
     DECLARE_GETPUTOOP(Double, D),
 
     {CC "allocateMemory0",    CC "(J)" ADR,              FN_PTR(Unsafe_AllocateMemory0)},
+    {CC "allocateMemoryZeroed0", CC "(J)" ADR,           FN_PTR(Unsafe_AllocateMemoryZeroed0)},
+    {CC "tryCollectDirectMemory0", CC "()Z",             FN_PTR(Unsafe_TryCollectDirectMemory0)},
     {CC "reallocateMemory0",  CC "(" ADR "J)" ADR,       FN_PTR(Unsafe_ReallocateMemory0)},
     {CC "freeMemory0",        CC "(" ADR ")V",           FN_PTR(Unsafe_FreeMemory0)},
 

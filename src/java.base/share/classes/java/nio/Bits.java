@@ -30,6 +30,7 @@ import jdk.internal.access.SharedSecrets;
 import jdk.internal.misc.Unsafe;
 import jdk.internal.misc.VM;
 import jdk.internal.misc.VM.BufferPool;
+import jdk.internal.vm.annotation.Contended;
 
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -92,10 +93,64 @@ class Bits {                            // package-private
     // direct buffer memory.  This value may be changed during VM
     // initialization if it is launched with "-XX:MaxDirectMemorySize=<size>".
     private static volatile long MAX_MEMORY = VM.maxDirectMemory();
-    private static final AtomicLong RESERVED_MEMORY = new AtomicLong();
     private static final AtomicLong TOTAL_CAPACITY = new AtomicLong();
-    private static final AtomicLong COUNT = new AtomicLong();
     private static volatile boolean MEMORY_LIMIT_SET;
+
+    // Low-contention striped counters for RESERVED_MEMORY and COUNT.
+    // Both fields live in the same @Contended stripe so updates hit one
+    // core-local cache line with zero VarHandle/MethodHandles bootstrap
+    // dependencies during early VM initialization.
+    @Contended
+    private static final class Stripe {
+        volatile long reservedMemory;
+        volatile long count;
+    }
+
+    private static final class StatsHolder {
+        private static final long RESERVED_OFFSET =
+            UNSAFE.objectFieldOffset(Stripe.class, "reservedMemory");
+        private static final long COUNT_OFFSET =
+            UNSAFE.objectFieldOffset(Stripe.class, "count");
+        private static final Stripe[] STRIPES;
+        private static final int STRIPE_MASK;
+
+        static {
+            int cpus = Runtime.getRuntime().availableProcessors();
+            int target = Math.min(128, Math.max(4, cpus << 1));
+            int n = 1;
+            while (n < target) {
+                n <<= 1;
+            }
+            Stripe[] arr = new Stripe[n];
+            for (int i = 0; i < n; i++) {
+                arr[i] = new Stripe();
+            }
+            STRIPES = arr;
+            STRIPE_MASK = n - 1;
+        }
+
+        static void add(long deltaReserved, long deltaCount) {
+            Stripe s = STRIPES[((int) Thread.currentThread().threadId()) & STRIPE_MASK];
+            UNSAFE.getAndAddLong(s, RESERVED_OFFSET, deltaReserved);
+            UNSAFE.getAndAddLong(s, COUNT_OFFSET, deltaCount);
+        }
+
+        static long sumReservedMemory() {
+            long sum = 0L;
+            for (Stripe s : STRIPES) {
+                sum += s.reservedMemory;
+            }
+            return Math.max(0L, sum);
+        }
+
+        static long sumCount() {
+            long sum = 0L;
+            for (Stripe s : STRIPES) {
+                sum += s.count;
+            }
+            return Math.max(0L, sum);
+        }
+    }
 
     // max. number of sleeps during try-reserving with exponentially
     // increasing delay before throwing OutOfMemoryError:
@@ -142,6 +197,27 @@ class Bits {                            // package-private
             // trigger VM's Reference processing
             System.gc();
 
+            if (tryReserveMemory(size, cap)) {
+                return;
+            }
+
+            // If -XX:+DisableExplicitGC turned System.gc() into a no-op,
+            // trigger an emergency direct-memory GC before backing off to OOM
+            // so unreachable DirectByteBuffers are reclaimed cleanly.
+            if (cap <= MAX_MEMORY && UNSAFE.tryCollectDirectMemory()) {
+                do {
+                    try {
+                        refprocActive = jlra.waitForReferenceProcessing();
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                        refprocActive = true;
+                    }
+                    if (tryReserveMemory(size, cap)) {
+                        return;
+                    }
+                } while (refprocActive);
+            }
+
             // A retry loop with exponential back-off delays.
             // Sometimes it would suffice to give up once reference
             // processing is complete.  But if there are many threads
@@ -175,7 +251,7 @@ class Bits {                            // package-private
             throw new OutOfMemoryError
                 ("Cannot reserve "
                  + size + " bytes of direct buffer memory (allocated: "
-                 + RESERVED_MEMORY.get() + ", limit: " + MAX_MEMORY +")");
+                 + StatsHolder.sumReservedMemory() + ", limit: " + MAX_MEMORY +")");
 
         } finally {
             if (interrupted) {
@@ -190,13 +266,22 @@ class Bits {                            // package-private
         // -XX:MaxDirectMemorySize limits the total capacity rather than the
         // actual memory usage, which will differ when buffers are page
         // aligned.
-        long totalCap;
-        while (cap <= MAX_MEMORY - (totalCap = TOTAL_CAPACITY.get())) {
-            if (TOTAL_CAPACITY.compareAndSet(totalCap, totalCap + cap)) {
-                RESERVED_MEMORY.addAndGet(size);
-                COUNT.incrementAndGet();
+        long maxMem = MAX_MEMORY;
+        if (cap == 0L) {
+            if (TOTAL_CAPACITY.get() <= maxMem) {
+                StatsHolder.add(size, 1L);
                 return true;
             }
+            return false;
+        }
+        long totalCap = TOTAL_CAPACITY.get();
+        while (cap <= maxMem - totalCap) {
+            long witness = TOTAL_CAPACITY.compareAndExchange(totalCap, totalCap + cap);
+            if (witness == totalCap) {
+                StatsHolder.add(size, 1L);
+                return true;
+            }
+            totalCap = witness;
         }
 
         return false;
@@ -204,10 +289,11 @@ class Bits {                            // package-private
 
 
     static void unreserveMemory(long size, long cap) {
-        long cnt = COUNT.decrementAndGet();
-        long reservedMem = RESERVED_MEMORY.addAndGet(-size);
-        long totalCap = TOTAL_CAPACITY.addAndGet(-cap);
-        assert cnt >= 0 && reservedMem >= 0 && totalCap >= 0;
+        StatsHolder.add(-size, -1L);
+        if (cap != 0L) {
+            long totalCap = TOTAL_CAPACITY.addAndGet(-cap);
+            assert totalCap >= 0;
+        }
     }
 
     static final BufferPool BUFFER_POOL = new BufferPool() {
@@ -217,7 +303,7 @@ class Bits {                            // package-private
         }
         @Override
         public long getCount() {
-            return Bits.COUNT.get();
+            return StatsHolder.sumCount();
         }
         @Override
         public long getTotalCapacity() {
@@ -225,7 +311,7 @@ class Bits {                            // package-private
         }
         @Override
         public long getMemoryUsed() {
-            return Bits.RESERVED_MEMORY.get();
+            return StatsHolder.sumReservedMemory();
         }
     };
 
