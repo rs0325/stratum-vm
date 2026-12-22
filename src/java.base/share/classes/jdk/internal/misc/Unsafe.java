@@ -642,6 +642,46 @@ public final class Unsafe {
     }
 
     /**
+     * Allocates a new zero-initialized block of native memory, of the given
+     * size in bytes. For large allocations, the underlying allocator may return
+     * OS-backed demand-zero pages without eagerly faulting every page.
+     *
+     * @throws RuntimeException if the size is negative or too large
+     *         for the native size_t type
+     *
+     * @throws OutOfMemoryError if the allocation is refused by the system
+     *
+     * @see #allocateMemory(long)
+     * @see #freeMemory(long)
+     */
+    public long allocateMemoryZeroed(long bytes) {
+        bytes = alignToHeapWordSize(bytes);
+
+        allocateMemoryChecks(bytes);
+
+        if (bytes == 0) {
+            return 0;
+        }
+
+        long p = allocateMemoryZeroed0(bytes);
+        if (p == 0) {
+            throw new OutOfMemoryError("Unable to allocate " + bytes + " bytes");
+        }
+
+        return p;
+    }
+
+    /**
+     * Triggers an emergency GC to reclaim unreachable direct buffer memory
+     * when {@code -XX:+DisableExplicitGC} is enabled and direct memory
+     * reservation is exhausted. Returns {@code true} if a GC was invoked,
+     * or {@code false} if {@code -XX:+DisableExplicitGC} is not set.
+     */
+    public boolean tryCollectDirectMemory() {
+        return tryCollectDirectMemory0();
+    }
+
+    /**
      * Validate the arguments to allocateMemory
      *
      * @throws RuntimeException if the arguments are invalid
@@ -3837,6 +3877,8 @@ public final class Unsafe {
 
 
     private native long allocateMemory0(long bytes);
+    private native long allocateMemoryZeroed0(long bytes);
+    private native boolean tryCollectDirectMemory0();
     private native long reallocateMemory0(long address, long bytes);
     private native void freeMemory0(long address);
     @IntrinsicCandidate
