@@ -491,7 +491,7 @@ for attempt in $(seq 1 30); do
 done
 
 echo "[gcp-lto-pgo] Uploading remote LTO/PGO runner script..."
-gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "$REMOTE_SCRIPT" "${VM_NAME}:~/remote-lto-pgo.sh"
+gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "$REMOTE_SCRIPT" "${VM_NAME}:remote-lto-pgo.sh"
 
 echo "[gcp-lto-pgo] Running isolated LTO + 2-Stage Minecraft PGO build & A/B benchmark..."
 gcloud compute ssh "$VM_NAME" \
@@ -502,7 +502,7 @@ gcloud compute ssh "$VM_NAME" \
 
 mkdir -p "$OUT_DIR"
 echo "[gcp-lto-pgo] Downloading results to $OUT_DIR..."
-gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "${VM_NAME}:~/stratum-gcp-lto-pgo-results.tar.gz" "$OUT_DIR/results.tar.gz"
+gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "${VM_NAME}:stratum-gcp-lto-pgo-results.tar.gz" "$OUT_DIR/results.tar.gz"
 tar -xzf "$OUT_DIR/results.tar.gz" -C "$OUT_DIR"
 rm -f "$OUT_DIR/results.tar.gz"
 

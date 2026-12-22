@@ -323,6 +323,7 @@ fi
 
 # 4. Run 5-tier progressive-load benchmark driver in Python
 python3 - "$WORK" "$RESULTS" "$TEMURIN_HOME/bin/java" "$STRATUM_HOME/bin/java" "$PAPER_JAR" "$PAPER_HEAP" "$TIERS" "$ENABLE_AOT_BOOT" <<'PYDRIVER'
+import collections
 import csv
 import json
 import os
@@ -471,6 +472,7 @@ def pregenerate_tier_world(tier_id, spec):
         f.write(
             "settings:\n"
             "  timeout-time: 600\n"
+            "  restart-on-crash: false\n"
             "world-settings:\n"
             "  default:\n"
             "    max-entity-collisions: 16\n"
@@ -479,80 +481,106 @@ def pregenerate_tier_world(tier_id, spec):
 
     print(f"[scaling] Pre-generating deterministic world for {tier_id} ({spec['name']})...", flush=True)
     p = subprocess.Popen(
-        [temurin_java, "-Xms4G", "-Xmx4G", "-XX:+UseG1GC", "-jar", paper_jar, "--nogui"],
+        [temurin_java, f"-Xms{heap}", f"-Xmx{heap}", "-XX:+UseG1GC", "-jar", paper_jar, "--nogui"],
         cwd=seed_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
     )
 
+    tail = collections.deque(maxlen=60)
+    save_sent = threading.Event()
+    save_done = threading.Event()
+
     def send(cmd):
-        p.stdin.write(cmd + "\n")
-        p.stdin.flush()
+        try:
+            p.stdin.write(cmd + "\n")
+            p.stdin.flush()
+        except OSError:
+            pass
+
+    def feed_commands():
+        cmds = [
+            "gamerule doDaylightCycle false",
+            "gamerule doWeatherCycle false",
+            "gamerule doMobSpawning false",
+            f"gamerule randomTickSpeed {spec['rts']}",
+            "scoreboard objectives add stratum_tick dummy",
+        ]
+        # Forceload chunks in 16x16 chunk (256x256 block) quadrants
+        half_blocks = spec["chunk_half"] * 16
+        step = 256
+        for bx in range(-half_blocks, half_blocks, step):
+            for bz in range(-half_blocks, half_blocks, step):
+                x2 = min(bx + step - 1, half_blocks - 1)
+                z2 = min(bz + step - 1, half_blocks - 1)
+                cmds.append(f"forceload add {bx} {bz} {x2} {z2}")
+
+        # Summon deterministic entities across loaded area
+        for i in range(spec["armor_stands"]):
+            x = -160 + (i % 25) * 13
+            z = -160 + (i // 25) * 13
+            cmds.append(f"summon armor_stand {x} 105 {z} {{NoGravity:1b,Invulnerable:1b}}")
+        for i in range(spec["villagers"]):
+            x = -180 + (i % 30) * 12
+            z = -180 + ((i // 30) % 30) * 12
+            cmds.append(f"summon villager {x} 105 {z} {{Invulnerable:1b}}")
+        for i in range(spec["zombies"]):
+            x = -140 + (i % 28) * 10
+            z = -140 + ((i // 28) % 28) * 10
+            cmds.append(f"summon zombie {x} 105 {z} {{PersistenceRequired:1b,Invulnerable:1b}}")
+        for i in range(spec["cows"]):
+            x = -120 + (i % 24) * 10
+            z = -120 + ((i // 24) % 24) * 10
+            cmds.append(f"summon cow {x} 105 {z} {{PersistenceRequired:1b,Invulnerable:1b}}")
+        for i in range(spec["items"]):
+            x = -60 + (i % 20) * 6
+            z = -60 + (i // 20) * 6
+            cmds.append(f"summon item {x} 105 {z} {{Age:-32768,Item:{{id:\"minecraft:cobblestone\",count:1}}}}")
+
+        # Active hopper pairs transferring items every cooldown cycle
+        for i in range(spec["hopper_pairs"]):
+            hx = -160 + (i % 32) * 10
+            hz = -160 + (i // 32) * 10
+            hy = 120
+            cmds.append(f"setblock {hx} {hy} {hz} minecraft:hopper[facing=east]{{Items:[{{Slot:0b,id:\"minecraft:stone\",count:1}}]}} replace")
+            cmds.append(f"setblock {hx + 1} {hy} {hz} minecraft:hopper[facing=west] replace")
+
+        # Moving minecarts on closed powered-rail loops
+        for i in range(spec["minecarts"]):
+            mx = -128 + (i % 16) * 16
+            mz = -128 + (i // 16) * 16
+            my = 124
+            cmds.append(f"fill {mx} {my - 1} {mz} {mx + 4} {my - 1} {mz} minecraft:redstone_block replace")
+            cmds.append(f"fill {mx} {my} {mz} {mx + 4} {my} {mz} minecraft:powered_rail[powered=true] replace")
+            cmds.append(f"summon minecart {mx + 2} {my + 1} {mz} {{Motion:[0.4d,0.0d,0.0d]}}")
+
+        for c in cmds:
+            if p.poll() is not None:
+                return
+            send(c)
+            time.sleep(0.005)
+
+        if p.poll() is not None:
+            return
+        save_sent.set()
+        send("save-all flush")
+        save_done.wait(timeout=180.0)
+        send("stop")
 
     done = False
-    for line in p.stdout:
+    for raw_line in p.stdout:
+        tail.append(raw_line.rstrip("\r\n"))
+        line = ANSI_RE.sub("", raw_line)
         if "Done (" in line and not done:
             done = True
-            cmds = [
-                "gamerule doDaylightCycle false",
-                "gamerule doWeatherCycle false",
-                "gamerule doMobSpawning false",
-                f"gamerule randomTickSpeed {spec['rts']}",
-                "scoreboard objectives add stratum_tick dummy",
-            ]
-            # Forceload chunks in 16x16 chunk (256x256 block) quadrants
-            half_blocks = spec["chunk_half"] * 16
-            step = 256
-            for bx in range(-half_blocks, half_blocks, step):
-                for bz in range(-half_blocks, half_blocks, step):
-                    x2 = min(bx + step - 1, half_blocks - 1)
-                    z2 = min(bz + step - 1, half_blocks - 1)
-                    cmds.append(f"forceload add {bx} {bz} {x2} {z2}")
+            threading.Thread(target=feed_commands, daemon=True).start()
+        if save_sent.is_set() and "Saved the game" in line and not save_done.is_set():
+            save_done.set()
 
-            # Summon deterministic entities across loaded area
-            for i in range(spec["armor_stands"]):
-                x = -160 + (i % 25) * 13
-                z = -160 + (i // 25) * 13
-                cmds.append(f"summon armor_stand {x} 105 {z} {{NoGravity:1b,Invulnerable:1b}}")
-            for i in range(spec["villagers"]):
-                x = -180 + (i % 30) * 12
-                z = -180 + ((i // 30) % 30) * 12
-                cmds.append(f"summon villager {x} 105 {z} {{Invulnerable:1b}}")
-            for i in range(spec["zombies"]):
-                x = -140 + (i % 28) * 10
-                z = -140 + ((i // 28) % 28) * 10
-                cmds.append(f"summon zombie {x} 105 {z} {{PersistenceRequired:1b,Invulnerable:1b}}")
-            for i in range(spec["cows"]):
-                x = -120 + (i % 24) * 10
-                z = -120 + ((i // 24) % 24) * 10
-                cmds.append(f"summon cow {x} 105 {z} {{PersistenceRequired:1b,Invulnerable:1b}}")
-            for i in range(spec["items"]):
-                x = -60 + (i % 20) * 6
-                z = -60 + (i // 20) * 6
-                cmds.append(f"summon item {x} 105 {z} {{Age:-32768,Item:{{id:\"minecraft:cobblestone\",count:1}}}}")
-
-            # Active hopper pairs transferring items every cooldown cycle
-            for i in range(spec["hopper_pairs"]):
-                hx = -160 + (i % 32) * 10
-                hz = -160 + (i // 32) * 10
-                hy = 120
-                cmds.append(f"setblock {hx} {hy} {hz} minecraft:hopper[facing=east]{{Items:[{{Slot:0b,id:\"minecraft:stone\",count:1}}]}} replace")
-                cmds.append(f"setblock {hx + 1} {hy} {hz} minecraft:hopper[facing=west] replace")
-
-            # Moving minecarts on closed powered-rail loops
-            for i in range(spec["minecarts"]):
-                mx = -128 + (i % 16) * 16
-                mz = -128 + (i // 16) * 16
-                my = 124
-                cmds.append(f"fill {mx} {my - 1} {mz} {mx + 4} {my - 1} {mz} minecraft:redstone_block replace")
-                cmds.append(f"fill {mx} {my} {mz} {mx + 4} {my} {mz} minecraft:powered_rail[powered=true] replace")
-                cmds.append(f"summon minecart {mx + 2} {my + 1} {mz} {{Motion:[0.4d,0.0d,0.0d]}}")
-
-            cmds.append("save-all flush")
-            cmds.append("stop")
-            for c in cmds:
-                send(c)
-                time.sleep(0.005)
-    rc = p.wait(timeout=600)
+    save_done.set()
+    rc = p.wait(timeout=900)
     if rc != 0:
+        print(f"[scaling] Last {len(tail)} lines of pre-generation log for {tier_id}:", file=sys.stderr, flush=True)
+        for tline in tail:
+            print(tline, file=sys.stderr, flush=True)
         raise RuntimeError(f"World pre-generation failed for {tier_id} (rc={rc})")
     return seed_dir
 
@@ -582,7 +610,7 @@ def parse_gc_log(gc_log_path):
             if st:
                 stalls += 1
                 stall_ms_total += float(st.group(1))
-            hm = re.search(r"([0-9]+)M->([0-9]+)M\([0-9]+M\)", line)
+            hm = re.search(r"([0-9]+)M(?:\([0-9]+%\))?->([0-9]+)M(?:\([0-9]+%\)|\([0-9]+M\))", line)
             if hm:
                 final_heap_mb = float(hm.group(2))
 
@@ -750,6 +778,45 @@ def run_aot_boot_bench(seed_dir):
     return aot_results
 
 
+def write_outputs(all_rows, aot_boot_rows):
+    with open(os.path.join(results_dir, "results.json"), "w", encoding="utf-8") as jf:
+        json.dump({"runs": all_rows, "aot_boot": aot_boot_rows}, jf, indent=2)
+
+    if all_rows:
+        fieldnames = list(all_rows[0].keys())
+        with open(os.path.join(results_dir, "results.csv"), "w", newline="", encoding="utf-8") as cf:
+            w = csv.DictWriter(cf, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerows(all_rows)
+
+    md_lines = [
+        "# Stratum VM 25 — GCP 5-Tier PaperMC Scaling Results",
+        "",
+        f"- Heap: `{heap}` | Tiers: `{', '.join(tiers)}`",
+        "",
+        "| Tier | Config | rc | Boot (s) | RT 5s (ms) | RT 10s (avg/min/max) | 1m TPS | Sprint (ms/t) | save-all (s) | STW GC (n/max/sum) | G1 MergeRoots | Safepoints (IC) | Stalls | Final Heap |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in all_rows:
+        mr = f"{r['g1_merge_roots_avg_ms']} ms" if r["g1_merge_roots_avg_ms"] is not None else "—"
+        sp = f"{r['sprint_mspt']} ms" if r["sprint_mspt"] is not None else "—"
+        tps = f"{r['tps_1m']}" if r["tps_1m"] is not None else "—"
+        md_lines.append(
+            f"| {r['tier']} | {r['config']} | {r['rc']} | {r['boot_s']} | {r['rt_5s_avg_ms']} | "
+            f"{r['rt_10s_avg_ms']}/{r['rt_10s_min_ms']}/{r['rt_10s_max_ms']} | {tps} | {sp} | "
+            f"{r['save_all_s']} | {r['stw_gc_count']}/{r['stw_gc_max_ms']}/{r['stw_gc_sum_ms']} | "
+            f"{mr} | {r['safepoints']} ({r['ic_buffer_full_safepoints']}) | {r['allocation_stalls']} | {r['final_heap_mb']} MB |"
+        )
+
+    if aot_boot_rows:
+        md_lines.extend(["", "## JEP 514/515 AOTCache Boot Comparison", "", "| Config | Phase | Boot (s) | rc |", "| :--- | :--- | ---: | ---: |"])
+        for a in aot_boot_rows:
+            md_lines.append(f"| {a['config']} | {a['phase']} | {a['boot_s']} | {a['rc']} |")
+
+    with open(os.path.join(results_dir, "SUMMARY.md"), "w", encoding="utf-8") as mf:
+        mf.write("\n".join(md_lines) + "\n")
+
+
 all_rows = []
 first_seed = None
 for tid in tiers:
@@ -760,45 +827,10 @@ for tid in tiers:
     for cfg_label, java_bin, flags in CONFIGS:
         row = run_single_benchmark(tid, spec, cfg_label, java_bin, flags, seed_dir)
         all_rows.append(row)
+    write_outputs(all_rows, [])
 
 aot_boot_rows = run_aot_boot_bench(first_seed) if (enable_aot_boot and first_seed) else []
-
-with open(os.path.join(results_dir, "results.json"), "w", encoding="utf-8") as jf:
-    json.dump({"runs": all_rows, "aot_boot": aot_boot_rows}, jf, indent=2)
-
-if all_rows:
-    fieldnames = list(all_rows[0].keys())
-    with open(os.path.join(results_dir, "results.csv"), "w", newline="", encoding="utf-8") as cf:
-        w = csv.DictWriter(cf, fieldnames=fieldnames)
-        w.writeheader()
-        w.writerows(all_rows)
-
-md_lines = [
-    "# Stratum VM 25 — GCP 5-Tier PaperMC Scaling Results",
-    "",
-    f"- Heap: `{heap}` | Tiers: `{', '.join(tiers)}`",
-    "",
-    "| Tier | Config | rc | Boot (s) | RT 5s (ms) | RT 10s (avg/min/max) | 1m TPS | Sprint (ms/t) | save-all (s) | STW GC (n/max/sum) | G1 MergeRoots | Safepoints (IC) | Stalls | Final Heap |",
-    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-]
-for r in all_rows:
-    mr = f"{r['g1_merge_roots_avg_ms']} ms" if r["g1_merge_roots_avg_ms"] is not None else "—"
-    sp = f"{r['sprint_mspt']} ms" if r["sprint_mspt"] is not None else "—"
-    tps = f"{r['tps_1m']}" if r["tps_1m"] is not None else "—"
-    md_lines.append(
-        f"| {r['tier']} | {r['config']} | {r['rc']} | {r['boot_s']} | {r['rt_5s_avg_ms']} | "
-        f"{r['rt_10s_avg_ms']}/{r['rt_10s_min_ms']}/{r['rt_10s_max_ms']} | {tps} | {sp} | "
-        f"{r['save_all_s']} | {r['stw_gc_count']}/{r['stw_gc_max_ms']}/{r['stw_gc_sum_ms']} | "
-        f"{mr} | {r['safepoints']} ({r['ic_buffer_full_safepoints']}) | {r['allocation_stalls']} | {r['final_heap_mb']} MB |"
-    )
-
-if aot_boot_rows:
-    md_lines.extend(["", "## JEP 514/515 AOTCache Boot Comparison", "", "| Config | Phase | Boot (s) | rc |", "| :--- | :--- | ---: | ---: |"])
-    for a in aot_boot_rows:
-        md_lines.append(f"| {a['config']} | {a['phase']} | {a['boot_s']} | {a['rc']} |")
-
-with open(os.path.join(results_dir, "SUMMARY.md"), "w", encoding="utf-8") as mf:
-    mf.write("\n".join(md_lines) + "\n")
+write_outputs(all_rows, aot_boot_rows)
 PYDRIVER
 
 tar -C "$WORK" -czf "$HOME/stratum-gcp-scaling-results.tar.gz" results
@@ -822,11 +854,11 @@ for attempt in $(seq 1 30); do
 done
 
 echo "[gcp-scaling] Uploading remote scaling runner script..."
-gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "$REMOTE_SCRIPT" "${VM_NAME}:~/remote-paper-scaling.sh"
+gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "$REMOTE_SCRIPT" "${VM_NAME}:remote-paper-scaling.sh"
 
 if [ -n "$STRATUM_TAR" ]; then
   echo "[gcp-scaling] Uploading Stratum VM 25 tarball ($(du -h "$STRATUM_TAR" | cut -f1))..."
-  gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "$STRATUM_TAR" "${VM_NAME}:~/stratum-jdk-linux-x64.tar.gz"
+  gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "$STRATUM_TAR" "${VM_NAME}:stratum-jdk-linux-x64.tar.gz"
 fi
 
 echo "[gcp-scaling] Running 5-tier progressive-load PaperMC scaling suite on '$VM_NAME'..."
@@ -838,7 +870,7 @@ gcloud compute ssh "$VM_NAME" \
 
 mkdir -p "$OUT_DIR"
 echo "[gcp-scaling] Downloading results to $OUT_DIR..."
-gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "${VM_NAME}:~/stratum-gcp-scaling-results.tar.gz" "$OUT_DIR/results.tar.gz"
+gcloud compute scp --project="$GCP_PROJECT" --zone="$GCP_ZONE" --quiet "${VM_NAME}:stratum-gcp-scaling-results.tar.gz" "$OUT_DIR/results.tar.gz"
 tar -xzf "$OUT_DIR/results.tar.gz" -C "$OUT_DIR"
 rm -f "$OUT_DIR/results.tar.gz"
 
