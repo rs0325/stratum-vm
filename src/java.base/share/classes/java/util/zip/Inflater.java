@@ -742,6 +742,66 @@ public class Inflater implements AutoCloseable {
         return pendingOutput;
     }
 
+    /**
+     * One-shot raw DEFLATE decompression (nowrap = true) for ZipFile fast path.
+     * Decompresses {@code src[srcOff .. srcOff + srcLen)} into
+     * {@code dst[dstOff .. dstOff + dstLen)} using libdeflate when available,
+     * returning the actual uncompressed byte count on success or {@code -1} to
+     * signal fallback to streaming {@link Inflater} decompression.
+     */
+    static int inflateRawOneShot(byte[] src, int srcOff, int srcLen,
+                                 byte[] dst, int dstOff, int dstLen) {
+        if (srcLen <= 0 || dstLen <= 0) {
+            return -1;
+        }
+        Preconditions.checkFromIndexSize(srcOff, srcLen, src.length, Preconditions.AIOOBE_FORMATTER);
+        Preconditions.checkFromIndexSize(dstOff, dstLen, dst.length, Preconditions.AIOOBE_FORMATTER);
+        return inflateRawOneShot0(src, srcOff, srcLen, dst, dstOff, dstLen);
+    }
+
+    /**
+     * Interrupt-safe, lock-free positional read (POSIX {@code pread64} or Windows
+     * {@code FILE_FLAG_OVERLAPPED} {@code ReadFile}) for the {@link ZipFile} read path.
+     * Reads up to {@code dstLen} bytes starting at file offset {@code pos} into
+     * {@code dst[dstOff .. dstOff + dstLen)} without modifying the file descriptor
+     * offset or closing the descriptor on thread interruption.
+     *
+     * @param handle POSIX file descriptor ({@code >= 0}) or Windows overlapped {@code HANDLE}
+     * @return number of bytes read ({@code >= 0}, {@code 0} on EOF),
+     *         {@code -1} on I/O or parameter error, or {@code -2} if unsupported
+     *         on this platform.
+     */
+    static int preadUpTo(long handle, byte[] dst, int dstOff, int dstLen, long pos) {
+        Preconditions.checkFromIndexSize(dstOff, dstLen, dst.length, Preconditions.AIOOBE_FORMATTER);
+        if (handle == -1L || pos < 0) {
+            return -1;
+        }
+        if (dstLen == 0) {
+            return 0;
+        }
+        return preadUpTo0(handle, dst, dstOff, dstLen, pos);
+    }
+
+    /**
+     * Opens an independent lock-free overlapped read handle on Windows via
+     * {@code ReOpenFile(origHandle, ... | FILE_FLAG_OVERLAPPED)} (with fallback to
+     * {@code CreateFileW(path)}). Returns {@code -1L} on non-Windows platforms or if
+     * an overlapped disk file handle cannot be opened.
+     */
+    static long openReadHandle(long origHandle, String path) {
+        return openReadHandle0(origHandle, path);
+    }
+
+    /**
+     * Closes a Windows read handle previously returned by {@link #openReadHandle}.
+     * No-op for {@code -1L} or on non-Windows platforms.
+     */
+    static void closeReadHandle(long handle) {
+        if (handle != -1L) {
+            closeReadHandle0(handle);
+        }
+    }
+
     private static native void initIDs();
     private static native long init(boolean nowrap);
     private static native void setDictionary(long addr, byte[] b, int off,
@@ -759,6 +819,13 @@ public class Inflater implements AutoCloseable {
     private native long inflateBufferBuffer(long addr,
         long inputAddress, int inputLen,
         long outputAddress, int outputLen) throws DataFormatException;
+    private static native int inflateRawOneShot0(
+        byte[] src, int srcOff, int srcLen,
+        byte[] dst, int dstOff, int dstLen);
+    private static native long openReadHandle0(long origHandle, String path);
+    private static native void closeReadHandle0(long handle);
+    private static native int preadUpTo0(
+        long handle, byte[] dst, int dstOff, int dstLen, long pos);
     private static native int getAdler(long addr);
     private static native void reset(long addr);
     private static native void end(long addr);

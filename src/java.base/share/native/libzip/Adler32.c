@@ -47,6 +47,14 @@ JNIEXPORT jint JNICALL
 Java_java_util_zip_Adler32_updateBytes(JNIEnv *env, jclass cls, jint adler,
                                        jarray b, jint off, jint len)
 {
+    if (len <= 0) {
+        return adler;
+    }
+    if (len <= 8192) {
+        Bytef stack_buf[8192];
+        (*env)->GetByteArrayRegion(env, (jbyteArray)b, off, len, (jbyte *)stack_buf);
+        return adler32(adler, stack_buf, len);
+    }
     Bytef *buf = (*env)->GetPrimitiveArrayCritical(env, b, 0);
     if (buf) {
         adler = adler32(adler, buf + off, len);

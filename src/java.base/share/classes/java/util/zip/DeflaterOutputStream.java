@@ -61,7 +61,7 @@ public class DeflaterOutputStream extends FilterOutputStream {
     /*
      * The default size of the output buffer
      */
-    static final int DEFAULT_BUF_SIZE = 512;
+    static final int DEFAULT_BUF_SIZE = 8192;
 
     /*
      * When calling Deflater.deflate() with Deflater.SYNC_FLUSH or Deflater.FULL_FLUSH,
@@ -93,6 +93,8 @@ public class DeflaterOutputStream extends FilterOutputStream {
     private boolean closed = false;
 
     private final boolean syncFlush;
+
+    private byte[] singleByteBuf;
 
     /**
      * Creates a new output stream with the specified compressor,
@@ -244,9 +246,12 @@ public class DeflaterOutputStream extends FilterOutputStream {
      */
     @Override
     public void write(int b) throws IOException {
-        byte[] buf = new byte[1];
-        buf[0] = (byte)(b & 0xff);
-        write(buf, 0, 1);
+        byte[] single = singleByteBuf;
+        if (single == null) {
+            single = singleByteBuf = new byte[1];
+        }
+        single[0] = (byte)(b & 0xff);
+        write(single, 0, 1);
     }
 
     /**
