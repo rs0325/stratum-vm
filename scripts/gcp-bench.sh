@@ -629,14 +629,14 @@ gcloud compute scp \
   --quiet \
   "$REPO_ROOT/benchmarks/StratumBench.java" \
   "$REPO_ROOT/benchmarks/HighLoadStressBench.java" \
-  "${VM_NAME}:~/benchmarks/"
+  "${VM_NAME}:benchmarks/"
 
 gcloud compute scp \
   --project="$GCP_PROJECT" \
   --zone="$GCP_ZONE" \
   --quiet \
   "$REMOTE_SCRIPT" \
-  "${VM_NAME}:~/remote-bench.sh"
+  "${VM_NAME}:remote-bench.sh"
 
 if [ -n "$UPLOAD_TAR" ]; then
   echo "[gcp-bench] Uploading Stratum VM 25 archive ($(du -h "$UPLOAD_TAR" | cut -f1))..."
@@ -645,7 +645,7 @@ if [ -n "$UPLOAD_TAR" ]; then
     --zone="$GCP_ZONE" \
     --quiet \
     "$UPLOAD_TAR" \
-    "${VM_NAME}:~/stratum-jdk-linux-x64.tar.gz"
+    "${VM_NAME}:stratum-jdk-linux-x64.tar.gz"
 fi
 
 echo "[gcp-bench] Running isolated benchmark suite '$SUITE' on '$VM_NAME'..."
@@ -661,7 +661,7 @@ gcloud compute scp \
   --project="$GCP_PROJECT" \
   --zone="$GCP_ZONE" \
   --quiet \
-  "${VM_NAME}:~/stratum-gcp-results.tar.gz" \
+  "${VM_NAME}:stratum-gcp-results.tar.gz" \
   "$OUT_DIR/results.tar.gz"
 
 tar -xzf "$OUT_DIR/results.tar.gz" -C "$OUT_DIR"
