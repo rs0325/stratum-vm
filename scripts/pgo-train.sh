@@ -89,9 +89,14 @@ fi
 
 STRATUM_BENCH_SRC="${BENCHMARKS_DIR}/StratumBench.java"
 HIGHLOAD_BENCH_SRC="${BENCHMARKS_DIR}/HighLoadStressBench.java"
+SMOKE_TEST_SRC="${BENCHMARKS_DIR}/StratumSmokeTest.java"
 if [[ ! -f "${STRATUM_BENCH_SRC}" || ! -f "${HIGHLOAD_BENCH_SRC}" ]]; then
     echo "ERROR: Expected StratumBench.java and HighLoadStressBench.java in '${BENCHMARKS_DIR}'." >&2
     exit 1
+fi
+HAS_SMOKE_TEST=false
+if [[ -f "${SMOKE_TEST_SRC}" ]]; then
+    HAS_SMOKE_TEST=true
 fi
 
 if [[ -n "${PAPER_JAR}" ]]; then
@@ -152,10 +157,17 @@ mkdir -p "${CLASSES_DIR}"
 JVM_CLASSES_DIR="$(to_jvm_path "${CLASSES_DIR}")"
 JVM_STRATUM_SRC="$(to_jvm_path "${STRATUM_BENCH_SRC}")"
 JVM_HIGHLOAD_SRC="$(to_jvm_path "${HIGHLOAD_BENCH_SRC}")"
+JVM_SMOKE_SRC=""
+if [[ "${HAS_SMOKE_TEST}" == true ]]; then
+    JVM_SMOKE_SRC="$(to_jvm_path "${SMOKE_TEST_SRC}")"
+fi
 
-TOTAL_STEPS=7
-if [[ -n "${PAPER_JAR}" ]]; then
+TOTAL_STEPS=8
+if [[ "${HAS_SMOKE_TEST}" == true ]]; then
     TOTAL_STEPS=9
+fi
+if [[ -n "${PAPER_JAR}" ]]; then
+    TOTAL_STEPS=$((TOTAL_STEPS + 2))
 fi
 
 echo "=============================================================================="
@@ -172,8 +184,13 @@ echo "[pgo-train] Instrumented JDK version:"
 "${JAVA}" -version 2>&1
 
 echo ""
-echo "[pgo-train] Compiling StratumBench.java and HighLoadStressBench.java..."
-"${JAVAC}" -d "${JVM_CLASSES_DIR}" "${JVM_STRATUM_SRC}" "${JVM_HIGHLOAD_SRC}"
+if [[ "${HAS_SMOKE_TEST}" == true ]]; then
+    echo "[pgo-train] Compiling StratumBench.java, HighLoadStressBench.java, and StratumSmokeTest.java..."
+    "${JAVAC}" -encoding UTF-8 -d "${JVM_CLASSES_DIR}" "${JVM_STRATUM_SRC}" "${JVM_HIGHLOAD_SRC}" "${JVM_SMOKE_SRC}"
+else
+    echo "[pgo-train] Compiling StratumBench.java and HighLoadStressBench.java..."
+    "${JAVAC}" -encoding UTF-8 -d "${JVM_CLASSES_DIR}" "${JVM_STRATUM_SRC}" "${JVM_HIGHLOAD_SRC}"
+fi
 
 echo ""
 echo "[pgo-train] [1/${TOTAL_STEPS}] StratumBench (server profile + G1GC)..."
@@ -214,6 +231,40 @@ echo ""
 echo "[pgo-train] [7/${TOTAL_STEPS}] HighLoadStressBench (-Xms1G -Xmx1G, server profile + JEP 521 GenShen + JEP 519 COH)..."
 "${JAVA}" -Xms1G -Xmx1G -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
     -cp "${JVM_CLASSES_DIR}" HighLoadStressBench ${STRESS_ARGS[@]+"${STRESS_ARGS[@]}"}
+
+STEP_IDX=8
+if [[ "${HAS_SMOKE_TEST}" == true ]]; then
+    echo ""
+    echo "[pgo-train] [${STEP_IDX}/${TOTAL_STEPS}] StratumSmokeTest (simdsort, AES/CFB8, UTF_8/DataIO, JEP 522 G1 cross-region)..."
+    "${JAVA}" -Xms512m -Xmx1G -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
+        -cp "${JVM_CLASSES_DIR}" StratumSmokeTest --mode=core
+    "${JAVA}" -Xms512m -Xmx1G -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:StratumProfile=server \
+        -cp "${JVM_CLASSES_DIR}" StratumSmokeTest --mode=g1-verify
+    STEP_IDX=$((STEP_IDX + 1))
+fi
+
+echo ""
+echo "[pgo-train] [${STEP_IDX}/${TOTAL_STEPS}] JEP 514/515 AOTCache training round-trip (standard + COH)..."
+AOT_STD_FILE="${WORK_DIR}/pgo-train-std.aot"
+AOT_COH_FILE="${WORK_DIR}/pgo-train-coh.aot"
+JVM_AOT_STD="$(to_jvm_path "${AOT_STD_FILE}")"
+JVM_AOT_COH="$(to_jvm_path "${AOT_COH_FILE}")"
+AOT_MAIN_CLASS="StratumBench"
+AOT_MAIN_ARGS=()
+if [[ "${HAS_SMOKE_TEST}" == true ]]; then
+    AOT_MAIN_CLASS="StratumSmokeTest"
+    AOT_MAIN_ARGS=("--mode=aot")
+fi
+"${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:StratumProfile=server -XX:AOTCacheOutput="${JVM_AOT_STD}" \
+    -cp "${JVM_CLASSES_DIR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
+"${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:StratumProfile=server -XX:AOTCache="${JVM_AOT_STD}" \
+    -cp "${JVM_CLASSES_DIR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
+"${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:StratumProfile=server -XX:AOTCacheOutput="${JVM_AOT_COH}" \
+    -cp "${JVM_CLASSES_DIR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
+"${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:StratumProfile=server -XX:AOTCache="${JVM_AOT_COH}" \
+    -cp "${JVM_CLASSES_DIR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
+rm -f "${AOT_STD_FILE}" "${AOT_COH_FILE}"
+STEP_IDX=$((STEP_IDX + 1))
 
 if [[ -n "${PAPER_JAR}" ]]; then
     run_paper_sprint() {
@@ -298,8 +349,8 @@ EOF
         fi
     }
 
-    run_paper_sprint 8 "g1" -XX:+UseG1GC
-    run_paper_sprint 9 "genshen" -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational
+    run_paper_sprint "${STEP_IDX}" "g1" -XX:+UseG1GC
+    run_paper_sprint "$((STEP_IDX + 1))" "genshen" -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational
 fi
 
 echo ""

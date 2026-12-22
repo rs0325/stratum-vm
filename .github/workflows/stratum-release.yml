@@ -200,7 +200,7 @@ jobs:
           make CONF_NAME="${{ matrix.conf_name }}" JOBS="$(nproc)" GIT= HOTSPOT_VM_DISTRO="Stratum VM" jdk-image
 
       # ------------------------------------------------------------------------
-      # Smoke verification (both platforms)
+      # Full smoke verification (Wave 1-3 + JEP 514/515 AOTCache, both platforms)
       # ------------------------------------------------------------------------
       - name: Smoke verification
         shell: bash
@@ -209,10 +209,27 @@ jobs:
           JDK_DIR="build/${{ matrix.conf_name }}/images/jdk"
           JAVA="${JDK_DIR}/bin/java"
           JAVAC="${JDK_DIR}/bin/javac"
+          IS_WIN=false
           if [[ "${{ matrix.platform }}" == "windows-x64" ]]; then
+            IS_WIN=true
             JAVA="${JAVA}.exe"
             JAVAC="${JAVAC}.exe"
           fi
+
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          to_jvm_path() {
+            if [[ "${IS_WIN}" == true ]]; then
+              cygpath -w "$1"
+            else
+              echo "$1"
+            fi
+          }
+          SMOKE_CLASSES="${SMOKE_DIR}/classes"
+          mkdir -p "${SMOKE_CLASSES}"
+          JVM_SMOKE_CLASSES="$(to_jvm_path "${SMOKE_CLASSES}")"
+
+          echo "=== [1/9] Version, vendor, bundled zlib, and libsimdsort binary checks ==="
           VERSION="$("${JAVA}" -version 2>&1)"
           echo "${VERSION}"
           grep -q '25.0.6' <<< "${VERSION}"
@@ -220,16 +237,132 @@ jobs:
           ! grep -q -- '-internal' <<< "${VERSION}"
           "${JAVA}" -XshowSettings:properties -version 2>&1 | grep -q 'java\.vendor = Stratum VM'
           grep -qE '^USE_EXTERNAL_LIBZ[[:space:]]*:=[[:space:]]*false$' "build/${{ matrix.conf_name }}/spec.gmk"
-          "${JAVA}" -XX:+UseCompactObjectHeaders -version
-          "${JAVA}" -XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational -version
 
-          BENCH_OUT="$(mktemp -d)"
-          trap 'rm -rf "${BENCH_OUT}"' EXIT
-          BENCH_OUT_ARG="${BENCH_OUT}"
-          if [[ "${{ matrix.platform }}" == "windows-x64" ]]; then
-            BENCH_OUT_ARG="$(cygpath -w "${BENCH_OUT}")"
+          if [[ "${IS_WIN}" == true ]]; then
+            test -f "${JDK_DIR}/bin/simdsort.dll"
+            ls -lh "${JDK_DIR}/bin/simdsort.dll"
+          else
+            test -f "${JDK_DIR}/lib/libsimdsort.so"
+            ls -lh "${JDK_DIR}/lib/libsimdsort.so"
+            # Verify AVX2 functions in libsimdsort.so contain zero EVEX (AVX-512) instructions
+            AVX2_DISASM="$(objdump -d --disassemble=avx2_sort --disassemble=avx2_partition "${JDK_DIR}/lib/libsimdsort.so")"
+            grep -q '<avx2_sort>:' <<< "${AVX2_DISASM}"
+            grep -q '<avx2_partition>:' <<< "${AVX2_DISASM}"
+            if grep -qE '%zmm|\bvcompress|\{k[0-7]\}' <<< "${AVX2_DISASM}"; then
+              echo "ERROR: EVEX / AVX-512 instruction leaked into AVX2 simdsort path!" >&2
+              grep -nE '%zmm|\bvcompress|\{k[0-7]\}' <<< "${AVX2_DISASM}" | head -n 20 >&2
+              exit 1
+            fi
+            echo "Verified: avx2_sort / avx2_partition contain zero EVEX instructions."
           fi
-          "${JAVAC}" -d "${BENCH_OUT_ARG}" benchmarks/StratumBench.java benchmarks/HighLoadStressBench.java
+
+          echo "=== [2/9] Compile StratumSmokeTest + Benchmarks ==="
+          "${JAVAC}" -encoding UTF-8 -d "${JVM_SMOKE_CLASSES}" \
+            benchmarks/StratumSmokeTest.java \
+            benchmarks/StratumBench.java \
+            benchmarks/HighLoadStressBench.java
+
+          echo "=== [3/9] #34 StratumProfile matrix (off/client/server x G1/ZGC/GenShen x std/COH) & flag precedence ==="
+          for profile in off client server; do
+            for gc in g1 zgc genshen; do
+              gc_flags=()
+              case "${gc}" in
+                g1)      gc_flags=(-XX:+UseG1GC) ;;
+                zgc)     gc_flags=(-XX:+UseZGC) ;;
+                genshen) gc_flags=(-XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational) ;;
+              esac
+              for coh in std coh; do
+                coh_flags=()
+                if [[ "${coh}" == "coh" ]]; then
+                  coh_flags=(-XX:+UseCompactObjectHeaders)
+                fi
+                OUT="$("${JAVA}" -XX:StratumProfile="${profile}" "${gc_flags[@]}" "${coh_flags[@]}" -Xlog:stratum=info -version 2>&1)"
+                if [[ "${profile}" == "off" ]]; then
+                  if grep -q "Stratum VM profile" <<< "${OUT}"; then
+                    echo "ERROR: Unexpected Stratum profile log when StratumProfile=off (${gc}/${coh})" >&2
+                    echo "${OUT}" >&2
+                    exit 1
+                  fi
+                else
+                  if ! grep -q "Stratum VM profile '${profile}' active:" <<< "${OUT}"; then
+                    echo "ERROR: Missing Stratum profile log for profile=${profile} (${gc}/${coh})" >&2
+                    echo "${OUT}" >&2
+                    exit 1
+                  fi
+                fi
+              done
+            done
+          done
+          FLAG_OUT="$("${JAVA}" -XX:StratumProfile=server -XX:MaxGCPauseMillis=123 -XX:+PrintFlagsFinal -version 2>&1)"
+          grep -qE 'MaxGCPauseMillis[[:space:]]*=[[:space:]]*123([[:space:]]|$)' <<< "${FLAG_OUT}"
+          echo "Verified: StratumProfile 18-case matrix & explicit flag precedence."
+
+          echo "=== [4/9] #34-#40 Core full smoke + NMT + libsimdsort load check ==="
+          CORE_LOG="${SMOKE_DIR}/core.log"
+          "${JAVA}" -XX:StratumProfile=server -XX:CompileThreshold=500 \
+            -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics \
+            -Xlog:library=info \
+            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=core 2>&1 | tee "${CORE_LOG}"
+          grep -q 'StratumSmokeTest\[core\]: ALL CHECKS PASSED' "${CORE_LOG}"
+          grep -q 'Native Memory Tracking:' "${CORE_LOG}"
+          if grep -qi 'simdsort' "${CORE_LOG}"; then
+            echo "Verified: libsimdsort loaded via -Xlog:library."
+          else
+            if [[ "${IS_WIN}" == false ]] && grep -qw 'avx2' /proc/cpuinfo 2>/dev/null; then
+              echo "ERROR: Host CPU supports AVX2 but simdsort was not logged by -Xlog:library!" >&2
+              exit 1
+            fi
+            echo "Note: simdsort load not logged (runner CPU may lack AVX2)."
+          fi
+
+          echo "=== [5/9] #36 VEX-256 CRC32 / CRC32C under -XX:UseAVX=2 ==="
+          "${JAVA}" -XX:UseAVX=2 -XX:CompileThreshold=500 \
+            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=crc32
+
+          echo "=== [6/9] #37 DirectByteBuffer reclaim under -XX:+DisableExplicitGC -XX:MaxDirectMemorySize=64M ==="
+          for gc in g1 zgc genshen; do
+            gc_flags=()
+            case "${gc}" in
+              g1)      gc_flags=(-XX:+UseG1GC) ;;
+              zgc)     gc_flags=(-XX:+UseZGC) ;;
+              genshen) gc_flags=(-XX:+UseShenandoahGC -XX:ShenandoahGCMode=generational) ;;
+            esac
+            "${JAVA}" "${gc_flags[@]}" -XX:+DisableExplicitGC -XX:MaxDirectMemorySize=64M \
+              -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=direct-oom
+          done
+
+          echo "=== [7/9] #40 AES/CFB8 bit-exact parity vs -XX:-UseAESIntrinsics ==="
+          AES_REF="$("${JAVA}" -XX:-UseAESIntrinsics -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aes-digest | grep '^AES_CFB8_DIGEST=' | tr -d '\r')"
+          AES_OPT="$("${JAVA}" -XX:CompileThreshold=500 -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aes-digest | grep '^AES_CFB8_DIGEST=' | tr -d '\r')"
+          echo "  Ref (-XX:-UseAESIntrinsics): ${AES_REF}"
+          echo "  Opt (AES-NI intrinsic)     : ${AES_OPT}"
+          test -n "${AES_REF}"
+          test "${AES_REF}" = "${AES_OPT}"
+
+          echo "=== [8/9] #41 JEP 522 G1 VerifyBeforeGC/VerifyAfterGC (std + COH) & deprecated flag tolerance ==="
+          "${JAVA}" -XX:+UseG1GC -XX:+VerifyBeforeGC -XX:+VerifyAfterGC \
+            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=g1-verify
+          "${JAVA}" -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:+VerifyBeforeGC -XX:+VerifyAfterGC \
+            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=g1-verify
+          "${JAVA}" -XX:G1UpdateBufferSize=256 -XX:+DeferInitialCardMark -version
+
+          echo "=== [9/9] #43 JEP 514/515 AOTCache round-trip (std + COH) ==="
+          AOT_STD="$(to_jvm_path "${SMOKE_DIR}/smoke-std.aot")"
+          AOT_COH="$(to_jvm_path "${SMOKE_DIR}/smoke-coh.aot")"
+          "${JAVA}" -XX:StratumProfile=server -XX:AOTCacheOutput="${AOT_STD}" \
+            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aot
+          test -s "${SMOKE_DIR}/smoke-std.aot"
+          "${JAVA}" -XX:StratumProfile=server -XX:AOTCache="${AOT_STD}" \
+            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aot
+
+          "${JAVA}" -XX:StratumProfile=server -XX:+UseCompactObjectHeaders -XX:AOTCacheOutput="${AOT_COH}" \
+            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aot
+          test -s "${SMOKE_DIR}/smoke-coh.aot"
+          "${JAVA}" -XX:StratumProfile=server -XX:+UseCompactObjectHeaders -XX:AOTCache="${AOT_COH}" \
+            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aot
+
+          rm -f "${SMOKE_DIR}/smoke-std.aot" "${SMOKE_DIR}/smoke-coh.aot"
+          echo "=== ALL FULL SMOKE CHECKS PASSED ==="
 
       # ------------------------------------------------------------------------
       # Package release archive + SHA256
