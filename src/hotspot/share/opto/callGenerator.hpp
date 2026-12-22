@@ -151,6 +151,13 @@ class CallGenerator : public ArenaObj {
                                            CallGenerator* if_hit,
                                            float hit_prob);
 
+  // How to make a call that checks multiple receiver types sharing a single resolved target:
+  static CallGenerator* for_predicted_call(ciKlass* const* predicted_receivers,
+                                           const float* hit_probs,
+                                           int num_receivers,
+                                           CallGenerator* if_missed,
+                                           CallGenerator* if_hit);
+
   static CallGenerator* for_guarded_call(ciKlass* predicted_receiver,
                                          CallGenerator* if_missed,
                                          CallGenerator* if_hit);

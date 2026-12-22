@@ -550,6 +550,26 @@ VTransformApplyResult VTransformPopulateIndexNode::apply(const VLoopAnalyzer& vl
   return VTransformApplyResult::make_vector(vn, _vlen, vn->length_in_bytes());
 }
 
+// Check if a T_INT vector shift count is already bitwise-masked to [0..mask].
+static bool is_already_masked_shift_vec(Node* in2, juint mask) {
+  if (in2->Opcode() != Op_AndV) {
+    return false;
+  }
+  for (uint i = 1; i <= 2; i++) {
+    Node* m = in2->in(i);
+    if (m->Opcode() == Op_Replicate) {
+      const TypeInt* mt = m->in(1)->find_int_type();
+      if (mt != nullptr && mt->is_con()) {
+        jint c = mt->get_con();
+        if (((juint)c & ~mask) == 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 VTransformApplyResult VTransformElementWiseVectorNode::apply(const VLoopAnalyzer& vloop_analyzer,
                                                              const GrowableArray<Node*>& vnode_idx_to_transformed_node) const {
   Node* first = nodes().at(0);
@@ -593,7 +613,34 @@ VTransformApplyResult VTransformElementWiseVectorNode::apply(const VLoopAnalyzer
   } else if (req() == 3 ||
              VectorNode::is_scalar_unary_op_with_equal_input_and_output_types(opc)) {
     assert(!VectorNode::is_roundopD(first) || in2->is_Con(), "rounding mode must be constant");
-    vn = VectorNode::make(opc, in1, in2, vlen, bt); // unary and binary
+    bool is_var_shift = false;
+    if (VectorNode::is_shift(first) && !VectorNode::is_vshift_cnt(in2)) {
+      assert(bt == T_INT || bt == T_LONG, "variable vector shift only for int/long");
+      assert(in2->bottom_type()->isa_vect() &&
+             in2->bottom_type()->is_vect()->element_basic_type() == T_INT &&
+             in2->bottom_type()->is_vect()->length() == vlen,
+             "variable shift count must be matching T_INT vector");
+      // Hardware variable vector shifts (e.g. AVX2 vpsllvd/vpsrlvd/vpsravd/vpsllvq/vpsrlvq)
+      // saturate/zero lanes when count >= lane width; mask shift counts per JLS 15.19.
+      juint mask = (bt == T_INT) ? (BitsPerInt - 1) : (BitsPerLong - 1);
+      if (!is_already_masked_shift_vec(in2, mask)) {
+        PhaseIdealLoop* phase = vloop_analyzer.vloop().phase();
+        Node* mask_con = phase->igvn().intcon((jint)mask);
+        VectorNode* mask_vec = VectorNode::scalar2vector(mask_con, vlen, T_INT);
+        register_new_node_from_vectorization(vloop_analyzer, mask_vec, first);
+
+        in2 = VectorNode::make(Op_AndV, in2, mask_vec, TypeVect::make(T_INT, vlen));
+        register_new_node_from_vectorization(vloop_analyzer, in2, first);
+      }
+      if (bt == T_LONG) {
+        // Each T_INT lane is masked to [0..63] (non-negative), so sign-extension
+        // via VectorCastI2X (vpmovsxdq) zero-extends each lane into 64-bit T_LONG.
+        in2 = VectorCastNode::make(Op_VectorCastI2X, in2, T_LONG, vlen);
+        register_new_node_from_vectorization(vloop_analyzer, in2, first);
+      }
+      is_var_shift = true;
+    }
+    vn = VectorNode::make(opc, in1, in2, vlen, bt, is_var_shift); // unary and binary
   } else {
     assert(req() == 4, "three inputs expected");
     assert(opc == Op_FmaD  ||

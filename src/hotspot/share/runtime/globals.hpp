@@ -1351,7 +1351,7 @@ const int ObjectAlignmentInBytes = 8;
           "-XX:MallocLimit=2g:oom"                                          \
           "-XX:MallocLimit=compiler:200m:oom,code:100m")                    \
                                                                             \
-  product(intx, TypeProfileWidth, 2,                                        \
+  product(intx, TypeProfileWidth, 4,                                        \
           "Number of receiver types to record in call/cast profile")        \
           range(0, 8)                                                       \
                                                                             \

@@ -190,7 +190,8 @@ VTransformNode* SuperWordVTransformBuilder::get_or_make_vtnode_vector_input_at_i
   Node_List* pack_in = _packset.pack_input_at_index_or_null(pack, index);
   if (pack_in != nullptr) {
     // Input is a matching pack -> vtnode already exists.
-    assert(index != 2 || !VectorNode::is_shift(p0), "shift's count cannot be vector");
+    assert(index != 2 || !VectorNode::is_shift(p0) || Matcher::supports_vector_variable_shifts(),
+           "shift's count cannot be vector without variable vector shift support");
     return get_vtnode(pack_in->at(0));
   }
 
