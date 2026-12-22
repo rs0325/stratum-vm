@@ -641,7 +641,27 @@ bool PhaseMacroExpand::can_eliminate_allocation(PhaseIterGVN* igvn, AllocateNode
           DEBUG_ONLY(disq_node = use;)
           NOT_PRODUCT(fail_eliminate = "null or TOP memory";)
           can_eliminate = false;
-        } else if (!reduce_merge_precheck) {
+        } else if (can_eliminate && igvn->C->do_reduce_allocation_merges() && sfpt->jvms() != nullptr) {
+          // Do not scalar replace an allocation referenced as the NSR merge
+          // pointer of an existing SafePointScalarMerge (e.g., if a reduced Phi
+          // collapsed to a single allocation before post-loop EA); deoptimization
+          // ObjectMergeValue::select() expects a real oop/null, not a scalar object.
+          JVMState* jvms = sfpt->jvms();
+          for (uint i = jvms->debug_start(); i < jvms->debug_end(); i++) {
+            Node* sfpt_in = sfpt->in(i);
+            if (sfpt_in != nullptr && sfpt_in->is_SafePointScalarMerge()) {
+              SafePointScalarMergeNode* smerge = sfpt_in->as_SafePointScalarMerge();
+              Node* nsr_ptr = sfpt->in(smerge->merge_pointer_idx(jvms));
+              if (nsr_ptr != nullptr && (nsr_ptr == res || nsr_ptr->uncast() == res)) {
+                DEBUG_ONLY(disq_node = smerge;)
+                NOT_PRODUCT(fail_eliminate = "Object is merge pointer of SafePointScalarMerge";)
+                can_eliminate = false;
+                break;
+              }
+            }
+          }
+        }
+        if (can_eliminate && !reduce_merge_precheck) {
           safepoints->append_if_missing(sfpt);
         }
       } else if (reduce_merge_precheck &&
