@@ -244,8 +244,14 @@ jobs:
           else
             test -f "${JDK_DIR}/lib/libsimdsort.so"
             ls -lh "${JDK_DIR}/lib/libsimdsort.so"
-            # Verify AVX2 functions in libsimdsort.so contain zero EVEX (AVX-512) instructions
-            AVX2_DISASM="$(objdump -d --disassemble=avx2_sort --disassemble=avx2_partition "${JDK_DIR}/lib/libsimdsort.so")"
+            # Verify installed libsimdsort.so exports avx2_sort and avx2_partition
+            SIMDSORT_EXPORTS="$(nm -D "${JDK_DIR}/lib/libsimdsort.so")"
+            grep -qE '[[:space:]]T[[:space:]]+avx2_sort$' <<< "${SIMDSORT_EXPORTS}"
+            grep -qE '[[:space:]]T[[:space:]]+avx2_partition$' <<< "${SIMDSORT_EXPORTS}"
+            # Verify unstripped avx2-x86_64-qsort.o contains zero EVEX (AVX-512) instructions
+            AVX2_OBJ="build/${{ matrix.conf_name }}/support/native/java.base/libsimdsort/avx2-x86_64-qsort.o"
+            test -f "${AVX2_OBJ}"
+            AVX2_DISASM="$(objdump -d "${AVX2_OBJ}")"
             grep -q '<avx2_sort>:' <<< "${AVX2_DISASM}"
             grep -q '<avx2_partition>:' <<< "${AVX2_DISASM}"
             if grep -qE '%zmm|\bvcompress|\{k[0-7]\}' <<< "${AVX2_DISASM}"; then
@@ -253,7 +259,7 @@ jobs:
               grep -nE '%zmm|\bvcompress|\{k[0-7]\}' <<< "${AVX2_DISASM}" | head -n 20 >&2
               exit 1
             fi
-            echo "Verified: avx2_sort / avx2_partition contain zero EVEX instructions."
+            echo "Verified: libsimdsort.so exports avx2_sort/avx2_partition and avx2-x86_64-qsort.o contains zero EVEX instructions."
           fi
 
           echo "=== [2/9] Compile StratumSmokeTest + Benchmarks ==="
@@ -332,7 +338,7 @@ jobs:
           done
 
           echo "=== [7/9] #40 AES/CFB8 bit-exact parity vs -XX:-UseAESIntrinsics ==="
-          AES_REF="$("${JAVA}" -XX:-UseAESIntrinsics -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aes-digest | grep '^AES_CFB8_DIGEST=' | tr -d '\r')"
+          AES_REF="$("${JAVA}" -XX:+UnlockDiagnosticVMOptions -XX:-UseAESIntrinsics -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aes-digest | grep '^AES_CFB8_DIGEST=' | tr -d '\r')"
           AES_OPT="$("${JAVA}" -XX:CompileThreshold=500 -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aes-digest | grep '^AES_CFB8_DIGEST=' | tr -d '\r')"
           echo "  Ref (-XX:-UseAESIntrinsics): ${AES_REF}"
           echo "  Opt (AES-NI intrinsic)     : ${AES_OPT}"
@@ -340,9 +346,9 @@ jobs:
           test "${AES_REF}" = "${AES_OPT}"
 
           echo "=== [8/9] #41 JEP 522 G1 VerifyBeforeGC/VerifyAfterGC (std + COH) & deprecated flag tolerance ==="
-          "${JAVA}" -XX:+UseG1GC -XX:+VerifyBeforeGC -XX:+VerifyAfterGC \
+          "${JAVA}" -XX:+UseG1GC -XX:+UnlockDiagnosticVMOptions -XX:+VerifyBeforeGC -XX:+VerifyAfterGC \
             -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=g1-verify
-          "${JAVA}" -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:+VerifyBeforeGC -XX:+VerifyAfterGC \
+          "${JAVA}" -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:+UnlockDiagnosticVMOptions -XX:+VerifyBeforeGC -XX:+VerifyAfterGC \
             -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=g1-verify
           "${JAVA}" -XX:G1UpdateBufferSize=256 -XX:+DeferInitialCardMark -version
 
