@@ -2,7 +2,7 @@
 
 [English (docs/BENCHMARKS.md)](BENCHMARKS.md) | **日本語**
 
-本ドキュメントは、**Stratum VM 25**（`stratum-25` ブランチ上のリリース前開発版、OpenJDK `25.0.6` LTS ベース、統合コミット `e61da13906`）と標準 **Eclipse Temurin `25.0.5.1+2-LTS`** の再現可能なベンチマークおよび CI 検証結果をまとめたものです。
+本ドキュメントは、**Stratum VM 25 `v25.0.0`**（OpenJDK `25.0.6` LTS ベース、`stratum-25` ブランチ、JVM 統合コミット `e61da13906` にて計測）と標準 **Eclipse Temurin `25.0.5.1+2-LTS`** の再現可能なベンチマークおよび CI 検証結果をまとめたものです。
 
 サーバー・マルチスレッドストレス・マイクロベンチマークおよび AOTCache 計測はすべて背景負荷ノイズを排除するため **Google Cloud 隔離環境（`c3d-standard-8` Spot）** で実施し、あわせて **GitHub Actions** による **Linux x64 / Windows x64** 両プラットフォームの 9 段階フルスモーク検証結果を記録しています。
 

@@ -2,7 +2,7 @@
 
 **English** | [日本語 (docs/BENCHMARKS.ja.md)](BENCHMARKS.ja.md)
 
-This document records the reproducible benchmark and CI verification results for **Stratum VM 25** (pre-release development on branch `stratum-25`, OpenJDK `25.0.6` LTS baseline, integration commit `e61da13906`) compared against stock **Eclipse Temurin `25.0.5.1+2-LTS`**.
+This document records the reproducible benchmark and CI verification results for **Stratum VM 25 `v25.0.0`** (OpenJDK `25.0.6` LTS baseline, branch `stratum-25`, benchmarked on JVM integration commit `e61da13906`) compared against stock **Eclipse Temurin `25.0.5.1+2-LTS`**.
 
 All server, stress, microbenchmark, and AOTCache measurements were executed on clean, isolated **Google Cloud `c3d-standard-8` Spot** instances (eliminating background desktop/OS noise), complemented by automated **GitHub Actions** 9-stage full-smoke CI verification on both **Linux x64** and **Windows x64**.
 

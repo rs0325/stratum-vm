@@ -6,7 +6,7 @@
 
 Instead of relying on brittle 30-flag JVM startup scripts, Stratum VM 25 combines OpenJDK 25's native platform improvements (JEP 514/515 AOTCache, JEP 519 Compact Object Headers, JEP 521 Generational Shenandoah, Generational ZGC) with Stratum's HotSpot C2 JIT, OpenJDK 26 JEP 522 G1 dual card table backport, locking, OS timer/scheduler, SIMD compression, AES-NI cryptography, NBT serialization, and NIO DirectByteBuffer optimizations behind a single ergonomic flag: **`-XX:StratumProfile=client`** or **`-XX:StratumProfile=server`**.
 
-> **Branch & Release Policy:** This `stratum-25` branch tracks **OpenJDK 25.0.6 LTS** in parallel alongside the default `stratum-21` branch (OpenJDK 21 LTS). Tagged releases on this branch will follow SemVer **`v25.x.y`** (currently pre-release development on integration commit `e61da13906`; no public `v25.x.y` release has been published yet).
+> **Branch & Release Policy:** This `stratum-25` branch tracks **OpenJDK 25.0.6 LTS** in parallel alongside the default `stratum-21` branch (OpenJDK 21 LTS). Tagged releases on this branch follow SemVer **`v25.x.y`** — latest release: **[`v25.0.0`](https://github.com/rs0325/stratum-vm/releases/tag/v25.0.0)**.
 >
 > Full Stratum VM 25 benchmark & verification report: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · [日本語版 (docs/BENCHMARKS.ja.md)](docs/BENCHMARKS.ja.md)
 > Upstream OpenJDK README & licensing: **[README.openjdk.md](README.openjdk.md)** · **[LICENSE](LICENSE)**

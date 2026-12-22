@@ -6,7 +6,7 @@
 
 脆弱で長大な 30 個以上の JVM 起動フラグに頼る代わりに、OpenJDK 25 標準機能（JEP 514/515 AOTCache、JEP 519 Compact Object Headers、JEP 521 Generational Shenandoah、Generational ZGC）と、Stratum 独自の HotSpot C2 JIT・OpenJDK 26 JEP 522 G1 デュアルカードテーブルバックポート・ロック・OS タイマー / スケジューラ・SIMD 圧縮・AES-NI 暗号化・NBT シリアライズ・NIO DirectByteBuffer の各最適化を、たった 1 つのエルゴノミクスフラグ **`-XX:StratumProfile=client`** / **`-XX:StratumProfile=server`** に統合しています。
 
-> **ブランチ・リリース方針:** 本ブランチ `stratum-25` は **OpenJDK 25.0.6 LTS** ベースとして、デフォルトブランチ `stratum-21`（OpenJDK 21 LTS）と並列共存します。本ブランチのリリースには SemVer **`v25.x.y`** タグを使用する方針です（現在は統合コミット `e61da13906` 上のリリース前開発版であり、`v25.x.y` の公開済みリリースはまだありません）。
+> **ブランチ・リリース方針:** 本ブランチ `stratum-25` は **OpenJDK 25.0.6 LTS** ベースとして、デフォルトブランチ `stratum-21`（OpenJDK 21 LTS）と並列共存します。本ブランチのリリースには SemVer **`v25.x.y`** タグを使用しています — 最新リリース: **[`v25.0.0`](https://github.com/rs0325/stratum-vm/releases/tag/v25.0.0)**。
 >
 > Stratum VM 25 ベンチマーク＆検証全記録: **[docs/BENCHMARKS.ja.md](docs/BENCHMARKS.ja.md)** · [English (docs/BENCHMARKS.md)](docs/BENCHMARKS.md)
 > 上流 OpenJDK README・ライセンス: **[README.openjdk.md](README.openjdk.md)** · **[LICENSE](LICENSE)**
