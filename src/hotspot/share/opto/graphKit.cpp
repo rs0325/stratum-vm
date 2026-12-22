@@ -3144,6 +3144,151 @@ Node* GraphKit::maybe_cast_profiled_obj(Node* obj,
   return obj;
 }
 
+//------------------collect_polymorphic_subtype_profile------------------------
+// Extract up to max_entries dominant concrete profiled receiver classes from
+// ReceiverTypeData at the current bci for a secondary-super instanceof or
+// checkcast check (interface, array-of-interface, or deep class).
+// Returns the number of selected classes (0 if the site does not qualify).
+int GraphKit::collect_polymorphic_subtype_profile(ciProfileData* data,
+                                                  Node* not_null_obj,
+                                                  Node* superklass,
+                                                  ciKlass* out_klasses[],
+                                                  float out_probs[],
+                                                  bool out_is_subtype[],
+                                                  int max_entries) {
+  if (!UsePolymorphicSubtypeCheck || PolymorphicSubtypeCheckMaxTypes <= 0) {
+    return 0;
+  }
+  if (!UseTypeProfile || !TypeProfileCasts) {
+    return 0;
+  }
+  if (stopped() || data == nullptr || !data->is_ReceiverTypeData()) {
+    return 0;
+  }
+  if (method()->method_data() == nullptr || !method()->method_data()->is_mature()) {
+    return 0;
+  }
+
+  // Skip if receiver already has an exact type (subtype check will fold statically).
+  const TypeOopPtr* obj_type = _gvn.type(not_null_obj)->isa_oopptr();
+  if (obj_type == nullptr || obj_type->klass_is_exact()) {
+    return 0;
+  }
+
+  // Target superklass must be a loaded constant klass that uses the slow
+  // secondary-supers check path (interfaces, arrays of interfaces, deep classes).
+  const TypeKlassPtr* super_tk = _gvn.type(superklass)->isa_klassptr();
+  if (super_tk == nullptr || !super_tk->singleton() || !super_tk->klass_is_exact() || !super_tk->is_loaded()) {
+    return 0;
+  }
+  ciKlass* super_ci_klass = super_tk->exact_klass(true);
+  if (super_ci_klass == nullptr || !super_ci_klass->is_loaded()) {
+    return 0;
+  }
+  if (!super_ci_klass->is_interface() &&
+      super_ci_klass->super_depth() < ciKlass::primary_super_limit()) {
+    return 0;
+  }
+
+  ciReceiverTypeData* rtd = (ciReceiverTypeData*)data->as_ReceiverTypeData();
+  const TypeKlassPtr* obj_klass_type = obj_type->as_klass_type();
+  const bool obj_klass_loaded = obj_klass_type->is_loaded();
+
+  struct PolyEntry {
+    ciKlass* klass;
+    uint64_t count;
+  };
+  const int kMaxProfileRows = 16;
+  PolyEntry entries[kMaxProfileRows];
+  int n_entries = 0;
+  uint64_t total_count = 0;
+  // Positive CounterData::count() holds overflow executions for unprofiled receiver klasses.
+  int overflow_count = rtd->count();
+  if (overflow_count > 0) {
+    total_count += (uint64_t)overflow_count;
+  }
+
+  const uint row_limit = rtd->row_limit();
+  for (uint i = 0; i < row_limit; i++) {
+    ciKlass* rk = rtd->receiver(i);
+    uint rc = rtd->receiver_count(i);
+    if (rk == nullptr || rc == 0) {
+      continue;
+    }
+    total_count += rc;
+    if (!rk->is_loaded() || rk->is_interface()) {
+      continue;
+    }
+    if (rk->is_instance_klass() && rk->is_abstract()) {
+      continue;
+    }
+    if (obj_klass_loaded) {
+      const TypeKlassPtr* rtk = TypeKlassPtr::make(rk, Type::trust_interfaces);
+      if (!rtk->maybe_java_subtype_of(obj_klass_type)) {
+        continue;
+      }
+    }
+    // Deduplicate in case racy interpreter profiling recorded the same klass twice.
+    bool merged = false;
+    for (int j = 0; j < n_entries; j++) {
+      if (entries[j].klass == rk) {
+        entries[j].count += rc;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged && n_entries < kMaxProfileRows) {
+      entries[n_entries].klass = rk;
+      entries[n_entries].count = rc;
+      n_entries++;
+    }
+  }
+
+  if (n_entries == 0 || total_count == 0) {
+    return 0;
+  }
+
+  // Sort entries by descending count (insertion sort; n_entries <= 16).
+  for (int i = 1; i < n_entries; i++) {
+    PolyEntry key = entries[i];
+    int j = i - 1;
+    while (j >= 0 && entries[j].count < key.count) {
+      entries[j + 1] = entries[j];
+      j--;
+    }
+    entries[j + 1] = key;
+  }
+
+  const int limit = MIN2<int>(n_entries, MIN2<int>((int)PolymorphicSubtypeCheckMaxTypes, max_entries));
+  int selected = 0;
+  uint64_t covered_count = 0;
+  for (int i = 0; i < limit; i++) {
+    // Require each included type to represent at least 10% of observed executions.
+    if (entries[i].count * 10 < total_count) {
+      break;
+    }
+    covered_count += entries[i].count;
+    selected++;
+  }
+
+  // Require the selected hot types to cover at least 80% of observed executions
+  // so megamorphic sites are never bloated with unproductive guards.
+  if (selected == 0 || covered_count * 5 < total_count * 4) {
+    return 0;
+  }
+
+  double rem_count = (double)total_count;
+  for (int i = 0; i < selected; i++) {
+    out_klasses[i] = entries[i].klass;
+    double p = (rem_count > 0.0) ? ((double)entries[i].count / rem_count) : PROB_FAIR;
+    out_probs[i] = MAX2(0.05f, MIN2(0.99f, (float)p));
+    rem_count -= (double)entries[i].count;
+    out_is_subtype[i] = entries[i].klass->is_subtype_of(super_ci_klass);
+  }
+
+  return selected;
+}
+
 //-------------------------------gen_instanceof--------------------------------
 // Generate an instance-of idiom.  Used by both the instance-of bytecode
 // and the reflective instance-of call.
@@ -3202,8 +3347,9 @@ Node* GraphKit::gen_instanceof(Node* obj, Node* superklass, bool safe_for_replac
     // We may not have profiling here or it may not help us. If we
     // have a speculative type use it to perform an exact cast.
     ciKlass* spec_obj_type = obj_type->speculative_type();
+    Node* cast_obj = nullptr;
     if (spec_obj_type != nullptr || (ProfileDynamicTypes && data != nullptr)) {
-      Node* cast_obj = maybe_cast_profiled_receiver(not_null_obj, nullptr, spec_obj_type, safe_for_replace);
+      cast_obj = maybe_cast_profiled_receiver(not_null_obj, nullptr, spec_obj_type, safe_for_replace);
       if (stopped()) {            // Profile disagrees with this path.
         set_control(null_ctl);    // Null is the only remaining possibility.
         return intcon(0);
@@ -3212,10 +3358,37 @@ Node* GraphKit::gen_instanceof(Node* obj, Node* superklass, bool safe_for_replac
         not_null_obj = cast_obj;
       }
     }
+    // If monomorphic narrowing did not apply, emit a zero-deopt polymorphic
+    // exact-klass guard cascade for hot secondary-super instanceof sites.
+    if (cast_obj == nullptr && ProfileDynamicTypes && data != nullptr) {
+      ciKlass* poly_klasses[8];
+      float    poly_probs[8];
+      bool     poly_is_subtype[8];
+      int n_poly = collect_polymorphic_subtype_profile(data, not_null_obj, superklass,
+                                                       poly_klasses, poly_probs,
+                                                       poly_is_subtype, 8);
+      if (n_poly > 0) {
+        Node* obj_klass = load_object_klass(not_null_obj);
+        for (int i = 0; i < n_poly && !stopped(); i++) {
+          const TypeKlassPtr* rtk = TypeKlassPtr::make(poly_klasses[i], Type::trust_interfaces);
+          Node* want_klass = makecon(rtk);
+          Node* cmp = _gvn.transform(new CmpPNode(obj_klass, want_klass));
+          Node* bol = _gvn.transform(new BoolNode(cmp, BoolTest::eq));
+          IfNode* iff = create_and_xform_if(control(), bol, poly_probs[i], COUNT_UNKNOWN);
+          Node* hit_ctrl  = _gvn.transform(new IfTrueNode(iff));
+          Node* miss_ctrl = _gvn.transform(new IfFalseNode(iff));
+          if (hit_ctrl != top()) {
+            region->add_req(hit_ctrl);
+            phi   ->add_req(intcon(poly_is_subtype[i] ? 1 : 0));
+          }
+          set_control(miss_ctrl);
+        }
+      }
+    }
   }
 
-  // Generate the subtype check
-  Node* not_subtype_ctrl = gen_subtype_check(not_null_obj, superklass);
+  // Generate the subtype check (fallback for unprofiled receiver types)
+  Node* not_subtype_ctrl = stopped() ? top() : gen_subtype_check(not_null_obj, superklass);
 
   // Plug in the success path to the general merge in slot 1.
   region->init_req(_obj_path, control());
@@ -3355,10 +3528,49 @@ Node* GraphKit::gen_checkcast(Node *obj, Node* superklass,
     if (improved_klass_ptr_type != klass_ptr_type && improved_klass_ptr_type->singleton()) {
       improved_superklass = makecon(improved_klass_ptr_type);
     }
-    Node* not_subtype_ctrl = gen_subtype_check(not_null_obj, improved_superklass);
 
-    // Plug in success path into the merge
-    cast_obj = _gvn.transform(new CheckCastPPNode(control(), not_null_obj, toop));
+    // If monomorphic narrowing did not apply, emit a zero-deopt polymorphic
+    // exact-klass guard cascade for hot secondary-super checkcast/aastore sites.
+    RegionNode* ok_region = nullptr;
+    if (improved_klass_ptr_type->klass_is_exact() && data != nullptr) {
+      ciKlass* poly_klasses[8];
+      float    poly_probs[8];
+      bool     poly_is_subtype[8];
+      int n_poly = collect_polymorphic_subtype_profile(data, not_null_obj, improved_superklass,
+                                                       poly_klasses, poly_probs,
+                                                       poly_is_subtype, 8);
+      int n_subtype = 0;
+      for (int i = 0; i < n_poly; i++) {
+        if (poly_is_subtype[i]) {
+          n_subtype++;
+        }
+      }
+      if (n_subtype > 0) {
+        ok_region = new RegionNode(1);
+        Node* obj_klass = load_object_klass(not_null_obj);
+        for (int i = 0; i < n_poly && !stopped(); i++) {
+          if (!poly_is_subtype[i]) {
+            // Non-subtypes fall through to gen_subtype_check -> ClassCastException.
+            continue;
+          }
+          const TypeKlassPtr* rtk = TypeKlassPtr::make(poly_klasses[i], Type::trust_interfaces);
+          Node* want_klass = makecon(rtk);
+          Node* cmp = _gvn.transform(new CmpPNode(obj_klass, want_klass));
+          Node* bol = _gvn.transform(new BoolNode(cmp, BoolTest::eq));
+          IfNode* iff = create_and_xform_if(control(), bol, poly_probs[i], COUNT_UNKNOWN);
+          Node* hit_ctrl  = _gvn.transform(new IfTrueNode(iff));
+          Node* miss_ctrl = _gvn.transform(new IfFalseNode(iff));
+          if (hit_ctrl != top()) {
+            ok_region->add_req(hit_ctrl);
+          }
+          set_control(miss_ctrl);
+        }
+      }
+    }
+
+    // Generate the subtype check (fallback for unprofiled or failing receiver types)
+    Node* not_subtype_ctrl = stopped() ? top() : gen_subtype_check(not_null_obj, improved_superklass);
+
     // Failure path ends in uncommon trap (or may be dead - failure impossible)
     if (failure_control == nullptr) {
       if (not_subtype_ctrl != top()) { // If failure is possible
@@ -3372,6 +3584,21 @@ Node* GraphKit::gen_checkcast(Node *obj, Node* superklass,
     } else {
       (*failure_control) = not_subtype_ctrl;
     }
+
+    if (ok_region != nullptr) {
+      if (control() != top()) {
+        ok_region->add_req(control());
+      }
+      if (ok_region->req() > 1) {
+        set_control(_gvn.transform(ok_region));
+        record_for_igvn(ok_region);
+      } else {
+        set_control(top());
+      }
+    }
+
+    // Plug in success path into the merge
+    cast_obj = stopped() ? top() : _gvn.transform(new CheckCastPPNode(control(), not_null_obj, toop));
   }
 
   region->init_req(_obj_path, control());

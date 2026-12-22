@@ -1773,6 +1773,40 @@ VTransformBoolTest PackSet::get_bool_test(const Node_List* bool_pack) const {
   return VTransformBoolTest(mask, is_negated);
 }
 
+// Can a shift node pack use per-lane variable vector shifts?
+bool SuperWord::supports_variable_vector_shift(Node* p0, uint vlen) const {
+  if (!Matcher::supports_vector_variable_shifts()) {
+    return false;
+  }
+  BasicType bt = velt_basic_type(p0);
+  int opc = p0->Opcode();
+  if (bt == T_INT) {
+    if (opc != Op_LShiftI && opc != Op_RShiftI && opc != Op_URShiftI) {
+      return false;
+    }
+  } else if (bt == T_LONG) {
+    if (opc != Op_LShiftL && opc != Op_RShiftL && opc != Op_URShiftL) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  if (!VectorNode::implemented(opc, vlen, bt)) {
+    return false;
+  }
+  // Per-lane shift counts are T_INT vectors; ensure masking (AndV + Replicate)
+  // and T_INT -> T_LONG widening (VectorCastI2X for long shifts) are supported.
+  if (!VectorNode::vector_size_supported_auto_vectorization(T_INT, (int)vlen) ||
+      !Matcher::match_rule_supported_auto_vectorization(Op_AndV, (int)vlen, T_INT) ||
+      !Matcher::match_rule_supported_auto_vectorization(Op_Replicate, (int)vlen, T_INT)) {
+    return false;
+  }
+  if (bt == T_LONG && !VectorCastNode::implemented(Op_ConvI2L, vlen, T_INT, T_LONG)) {
+    return false;
+  }
+  return true;
+}
+
 //------------------------------profitable---------------------------
 // For pack p, are all operands and all uses (with in the block) vector?
 bool SuperWord::profitable(const Node_List* p) const {
@@ -1823,12 +1857,18 @@ bool SuperWord::profitable(const Node_List* p) const {
     }
   }
   if (VectorNode::is_shift(p0)) {
-    // For now, return false if shift count is vector or not scalar promotion
-    // case (different shift counts) because it is not supported yet.
     Node* cnt = p0->in(2);
     Node_List* cnt_pk = get_pack(cnt);
     if (cnt_pk != nullptr || _packset.same_inputs_at_index_or_null(p, 2) == nullptr) {
-      return false;
+      // Allow per-lane variable vector shifts on targets that support them
+      // (e.g. AVX2+ vpsllvd/vpsrlvd/vpsravd/vpsllvq/vpsrlvq) when the shift
+      // count is a matching T_INT vector pack or PopulateIndex.
+      if (!supports_variable_vector_shift(p0, p->size()) || !is_vector_use(p0, 2)) {
+        return false;
+      }
+      if (cnt_pk != nullptr && velt_basic_type(cnt) != T_INT) {
+        return false;
+      }
     }
   }
   if (!p0->is_Store()) {
@@ -2212,6 +2252,11 @@ bool SuperWord::has_use_pack_superset(const Node* n_super, const Node* n_sub) co
     // ... and all input edges: use_sub->in(i) == n_sub.
     uint start, end;
     VectorNode::vector_operands(use_sub, &start, &end);
+    if (VectorNode::is_shift(use_sub) &&
+        Matcher::supports_vector_variable_shifts() &&
+        (velt_basic_type(use_sub) == T_INT || velt_basic_type(use_sub) == T_LONG)) {
+      end = 3;
+    }
     for (uint i = start; i < end; i++) {
       if (use_sub->in(i) != n_sub) { continue; }
 
@@ -2254,6 +2299,11 @@ uint SuperWord::find_use_def_boundary(const Node_List* pack) const {
   // Inputs range
   uint start, end;
   VectorNode::vector_operands(p0, &start, &end);
+  if (VectorNode::is_shift(p0) &&
+      Matcher::supports_vector_variable_shifts() &&
+      (velt_basic_type(p0) == T_INT || velt_basic_type(p0) == T_LONG)) {
+    end = 3;
+  }
 
   for (int i = pack->size() - 2; i >= 0; i--) {
     // For all neighbours
@@ -2308,7 +2358,7 @@ bool SuperWord::is_vector_use(Node* use, int u_idx) const {
     Node* n = u_pk->at(0)->in(u_idx);
     if (n == iv()) {
       // check for index population
-      BasicType bt = velt_basic_type(use);
+      BasicType bt = (u_idx == 2 && VectorNode::is_shift(use)) ? T_INT : velt_basic_type(use);
       if (!VectorNode::is_populate_index_supported(bt)) return false;
       for (uint i = 1; i < u_pk->size(); i++) {
         // We can create a vector filled with iv indices if all other nodes
@@ -2328,7 +2378,7 @@ bool SuperWord::is_vector_use(Node* use, int u_idx) const {
     return true;
   }
 
-  if (!is_velt_basic_type_compatible_use_def(use, def)) {
+  if (!is_velt_basic_type_compatible_use_def(use, u_idx, def)) {
     return false;
   }
 
@@ -2394,11 +2444,12 @@ Node_List* PackSet::strided_pack_input_at_index_or_null(const Node_List* pack, c
 
 // Check if the output type of def is compatible with the input type of use, i.e. if the
 // types have the same size.
-bool SuperWord::is_velt_basic_type_compatible_use_def(Node* use, Node* def) const {
+bool SuperWord::is_velt_basic_type_compatible_use_def(Node* use, int u_idx, Node* def) const {
   assert(in_bb(def) && in_bb(use), "both use and def are in loop");
 
   // Conversions are trivially compatible.
-  if (VectorNode::is_convert_opcode(use->Opcode())) {
+  int use_opc = use->Opcode();
+  if (VectorNode::is_convert_opcode(use_opc)) {
     return true;
   }
 
@@ -2408,8 +2459,15 @@ bool SuperWord::is_velt_basic_type_compatible_use_def(Node* use, Node* def) cons
   assert(is_java_primitive(use_bt), "sanity %s", type2name(use_bt));
   assert(is_java_primitive(def_bt), "sanity %s", type2name(def_bt));
 
+  // Variable vector shift on T_LONG takes a T_INT shift count at input index 2.
+  if (u_idx == 2 &&
+      (use_opc == Op_LShiftL || use_opc == Op_RShiftL || use_opc == Op_URShiftL) &&
+      Matcher::supports_vector_variable_shifts()) {
+    return use_bt == T_LONG && def_bt == T_INT;
+  }
+
   // Nodes like Long.bitCount: expect long input, and int output.
-  if (VectorNode::is_scalar_op_that_returns_int_but_vector_op_returns_long(use->Opcode())) {
+  if (VectorNode::is_scalar_op_that_returns_int_but_vector_op_returns_long(use_opc)) {
     return type2aelembytes(def_bt) == 8 &&
            type2aelembytes(use_bt) == 4;
   }

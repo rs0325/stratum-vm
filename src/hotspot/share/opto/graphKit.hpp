@@ -442,6 +442,16 @@ class GraphKit : public Phase {
                                      ciKlass* spec,
                                      bool safe_for_replace);
 
+  // Collect dominant concrete profiled receiver classes for polymorphic
+  // instanceof / checkcast klass guard cascades (zero-deopt fallback).
+  int collect_polymorphic_subtype_profile(ciProfileData* data,
+                                          Node* not_null_obj,
+                                          Node* superklass,
+                                          ciKlass* out_klasses[],
+                                          float out_probs[],
+                                          bool out_is_subtype[],
+                                          int max_entries);
+
   // Cast obj to type and emit guard unless we had too many traps here already
   Node* maybe_cast_profiled_obj(Node* obj,
                                 ciKlass* type,

@@ -636,6 +636,8 @@ private:
 
   // Can code be generated for the pack, restricted to size nodes?
   bool implemented(const Node_List* pack, const uint size) const;
+  // Can a shift node pack use per-lane variable vector shifts (e.g. AVX2 vpsllvd/vpsrlvd/vpsravd/vpsllvq/vpsrlvq)?
+  bool supports_variable_vector_shift(Node* p0, uint vlen) const;
   // Find the maximal implemented size smaller or equal to the packs size
   uint max_implemented_size(const Node_List* pack);
 
@@ -653,7 +655,7 @@ private:
   // Is use->in(u_idx) a vector use?
   bool is_vector_use(Node* use, int u_idx) const;
 
-  bool is_velt_basic_type_compatible_use_def(Node* use, Node* def) const;
+  bool is_velt_basic_type_compatible_use_def(Node* use, int u_idx, Node* def) const;
 
   bool schedule_and_apply() const;
 };
