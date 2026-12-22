@@ -51,21 +51,16 @@ G1YoungGenSizer::G1YoungGenSizer() : _sizer_kind(SizerDefaults),
   }
 
   if (FLAG_IS_CMDLINE(NewSize)) {
-    _min_desired_young_length = MAX2((uint) (NewSize / G1HeapRegion::GrainBytes),
-                                     1U);
+    Atomic::store(&_min_desired_young_length, MAX2((uint) (NewSize / G1HeapRegion::GrainBytes), 1U));
     if (FLAG_IS_CMDLINE(MaxNewSize)) {
-      _max_desired_young_length =
-                             MAX2((uint) (MaxNewSize / G1HeapRegion::GrainBytes),
-                                  1U);
+      Atomic::store(&_max_desired_young_length, MAX2((uint) (MaxNewSize / G1HeapRegion::GrainBytes), 1U));
       _sizer_kind = SizerMaxAndNewSize;
-      _use_adaptive_sizing = _min_desired_young_length != _max_desired_young_length;
+      _use_adaptive_sizing = min_desired_young_length() != max_desired_young_length();
     } else {
       _sizer_kind = SizerNewSizeOnly;
     }
   } else if (FLAG_IS_CMDLINE(MaxNewSize)) {
-    _max_desired_young_length =
-                             MAX2((uint) (MaxNewSize / G1HeapRegion::GrainBytes),
-                                  1U);
+    Atomic::store(&_max_desired_young_length, MAX2((uint) (MaxNewSize / G1HeapRegion::GrainBytes), 1U));
     _sizer_kind = SizerMaxNewSizeOnly;
   }
 }
@@ -111,20 +106,22 @@ void G1YoungGenSizer::recalculate_min_max_young_length(uint number_of_heap_regio
 }
 
 void G1YoungGenSizer::adjust_max_new_size(uint number_of_heap_regions) {
-
   // We need to pass the desired values because recalculation may not update these
   // values in some cases.
-  uint temp = _min_desired_young_length;
-  uint result = _max_desired_young_length;
-  recalculate_min_max_young_length(number_of_heap_regions, &temp, &result);
+  uint unused_new_min = min_desired_young_length();
+  uint new_max = max_desired_young_length();
+  recalculate_min_max_young_length(number_of_heap_regions, &unused_new_min, &new_max);
 
-  size_t max_young_size = result * G1HeapRegion::GrainBytes;
+  size_t max_young_size = new_max * G1HeapRegion::GrainBytes;
   if (max_young_size != MaxNewSize) {
     FLAG_SET_ERGO(MaxNewSize, max_young_size);
   }
 }
 
 void G1YoungGenSizer::heap_size_changed(uint new_number_of_heap_regions) {
-  recalculate_min_max_young_length(new_number_of_heap_regions, &_min_desired_young_length,
-          &_max_desired_young_length);
+  uint min = min_desired_young_length();
+  uint max = max_desired_young_length();
+  recalculate_min_max_young_length(new_number_of_heap_regions, &min, &max);
+  Atomic::store(&_min_desired_young_length, min);
+  Atomic::store(&_max_desired_young_length, max);
 }

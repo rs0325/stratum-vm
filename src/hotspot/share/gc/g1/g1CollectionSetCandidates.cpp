@@ -64,9 +64,10 @@ void G1CSetCandidateGroup::calculate_efficiency() {
 }
 
 size_t G1CSetCandidateGroup::liveness() const {
-  size_t capacity = length() * G1HeapRegion::GrainBytes;
+  assert(length() > 0, "must be");
+  size_t capacity = (size_t)length() * G1HeapRegion::GrainBytes;
 
-  return (size_t) ceil(((capacity - _reclaimable_bytes) * 100.0) / capacity);
+  return (size_t) ceil(((double)(capacity - _reclaimable_bytes) * 100.0) / (double)capacity);
 }
 
 void G1CSetCandidateGroup::clear(bool uninstall_group_cardset) {

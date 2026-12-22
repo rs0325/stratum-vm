@@ -536,9 +536,7 @@ class JVMCIRuntime: public CHeapObj<mtJVMCI> {
   // followed by its address.
   static void log_object(JavaThread* thread, oopDesc* object, bool as_string, bool newline);
 #if INCLUDE_G1GC
-  using CardValue = G1CardTable::CardValue;
   static void write_barrier_pre(JavaThread* thread, oopDesc* obj);
-  static void write_barrier_post(JavaThread* thread, volatile CardValue* card);
 #endif
   static jboolean validate_object(JavaThread* thread, oopDesc* parent, oopDesc* child);
 

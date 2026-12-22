@@ -607,6 +607,8 @@ public:
   bool concurrent_cycle_abort();
   void concurrent_cycle_end(bool mark_cycle_completed);
 
+  uint worker_id_offset() const { return _worker_id_offset; }
+
   // Notifies marking threads to abort. This is a best-effort notification. Does not
   // guarantee or update any state after the call. Root region scan must not be
   // running.

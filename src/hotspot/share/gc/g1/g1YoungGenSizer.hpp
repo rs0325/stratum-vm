@@ -25,6 +25,7 @@
 #ifndef SHARE_GC_G1_G1YOUNGGENSIZER_HPP
 #define SHARE_GC_G1_G1YOUNGGENSIZER_HPP
 
+#include "runtime/atomic.hpp"
 #include "utilities/globalDefinitions.hpp"
 
 // There are three command line options related to the young gen size:
@@ -78,8 +79,8 @@ private:
   // true otherwise.
   bool _use_adaptive_sizing;
 
-  uint _min_desired_young_length;
-  uint _max_desired_young_length;
+  volatile uint _min_desired_young_length;
+  volatile uint _max_desired_young_length;
 
   uint calculate_default_min_length(uint new_number_of_heap_regions);
   uint calculate_default_max_length(uint new_number_of_heap_regions);
@@ -96,10 +97,10 @@ public:
 
   virtual void heap_size_changed(uint new_number_of_heap_regions);
   uint min_desired_young_length() const {
-    return _min_desired_young_length;
+    return Atomic::load(&_min_desired_young_length);
   }
   uint max_desired_young_length() const {
-    return _max_desired_young_length;
+    return Atomic::load(&_max_desired_young_length);
   }
 
   bool use_adaptive_young_list_length() const {
