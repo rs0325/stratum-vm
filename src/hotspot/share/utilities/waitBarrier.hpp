@@ -34,6 +34,9 @@
 #if defined(LINUX)
 #include "waitBarrier_linux.hpp"
 typedef LinuxWaitBarrier WaitBarrierDefault;
+#elif defined(_WINDOWS)
+#include "waitBarrier_windows.hpp"
+typedef WindowsWaitBarrier WaitBarrierDefault;
 #else
 typedef GenericWaitBarrier WaitBarrierDefault;
 #endif

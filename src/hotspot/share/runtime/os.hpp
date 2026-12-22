@@ -363,6 +363,16 @@ class os: AllStatic {
   // Note that on some OSes this can change dynamically.
   static int active_processor_count();
 
+  // Returns the number of performance (P-core) logical processors available
+  // to this process on hybrid CPU topologies (e.g., Intel Alder Lake+ / Core Ultra).
+  // On homogeneous CPUs or platforms without hybrid detection, returns
+  // active_processor_count().
+#if defined(LINUX) || defined(_WINDOWS)
+  static int performance_core_count();
+#else
+  static int performance_core_count() { return active_processor_count(); }
+#endif
+
   // At startup the number of active CPUs this process is allowed to run on.
   // This value does not change dynamically. May be different from active_processor_count().
   static int initial_active_processor_count() {

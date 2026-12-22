@@ -110,6 +110,16 @@
 #include <winsock2.h>
 #include <versionhelpers.h>
 
+// Windows 10 1803+ per-timer high-resolution waitable timer flag (0.5ms
+// precision without globally raising the OS timer interrupt rate).
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+typedef BOOL (WINAPI *SetProcessInformationFnPtr)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
+#endif
+
 // For DLL loading/load error detection
 // Values of PE COFF
 #define IMAGE_FILE_PTR_TO_SIGNATURE 0x3c
@@ -140,19 +150,19 @@ LPTOP_LEVEL_EXCEPTION_FILTER previousUnhandledExceptionFilter = nullptr;
 // save DLL module handle, used by GetModuleFileName
 
 HINSTANCE vm_lib_handle;
+static bool _high_res_timer_active = false;
+static bool _has_high_res_waitable_timer = false;
 
 static void windows_preinit(HINSTANCE hinst) {
   vm_lib_handle = hinst;
-  if (ForceTimeHighResolution) {
-    timeBeginPeriod(1L);
-  }
   WindowsDbgHelp::pre_initialize();
   SymbolEngine::pre_initialize();
 }
 
 static void windows_atexit() {
-  if (ForceTimeHighResolution) {
+  if (_high_res_timer_active) {
     timeEndPeriod(1L);
+    _high_res_timer_active = false;
   }
 #if defined(USE_VECTORED_EXCEPTION_HANDLING)
   if (topLevelVectoredExceptionHandler != nullptr) {
@@ -932,6 +942,9 @@ int os::active_processor_count() {
   }
 
   bool schedules_all_processor_groups = win32::is_windows_11_or_greater() || win32::is_windows_server_2022_or_greater();
+  if (FLAG_IS_DEFAULT(UseAllWindowsProcessorGroups) && schedules_all_processor_groups) {
+    FLAG_SET_ERGO(UseAllWindowsProcessorGroups, true);
+  }
   if (UseAllWindowsProcessorGroups && !schedules_all_processor_groups && !win32::processor_group_warning_displayed()) {
     win32::set_processor_group_warning_displayed(true);
     FLAG_SET_DEFAULT(UseAllWindowsProcessorGroups, false);
@@ -1044,6 +1057,129 @@ int os::active_processor_count() {
   }
 
   return logical_processors == 0 ? si.dwNumberOfProcessors : logical_processors;
+}
+
+#ifdef SYSTEM_CPU_SET_INFORMATION_PARKED
+typedef BOOL (WINAPI *GetSystemCpuSetInformationFnPtr)(
+    PSYSTEM_CPU_SET_INFORMATION Information,
+    ULONG BufferLength,
+    PULONG ReturnedLength,
+    HANDLE Process,
+    ULONG Flags);
+#endif
+
+int os::performance_core_count() {
+  int active = os::active_processor_count();
+  if (ActiveProcessorCount > 0 || active <= 1) {
+    return active;
+  }
+
+#ifdef SYSTEM_CPU_SET_INFORMATION_PARKED
+  HMODULE kernel32 = ::GetModuleHandle(TEXT("kernel32.dll"));
+  GetSystemCpuSetInformationFnPtr get_cpu_sets = (kernel32 != nullptr)
+      ? reinterpret_cast<GetSystemCpuSetInformationFnPtr>(
+            ::GetProcAddress(kernel32, "GetSystemCpuSetInformation"))
+      : nullptr;
+  if (get_cpu_sets == nullptr) {
+    return active;
+  }
+
+  ULONG needed = 0;
+  BOOL first_res = get_cpu_sets(nullptr, 0, &needed, ::GetCurrentProcess(), 0);
+  if (first_res || ::GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+      needed == 0 || static_cast<size_t>(needed) > 4 * M) {
+    return active;
+  }
+
+  char* buf = static_cast<char*>(os::malloc(needed, mtInternal));
+  if (buf == nullptr) {
+    return active;
+  }
+
+  ULONG returned = 0;
+  if (!get_cpu_sets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf),
+                    needed, &returned, ::GetCurrentProcess(), 0)) {
+    os::free(buf);
+    return active;
+  }
+
+  // If this process is restricted to a single processor group with a known
+  // affinity mask, intersect CPU sets with that affinity mask so pinning to
+  // only P-cores or only E-cores is respected.
+  bool filter_by_affinity = false;
+  USHORT proc_group = 0;
+  DWORD_PTR proc_mask = 0;
+  DWORD_PTR sys_mask = 0;
+  USHORT group_count = 0;
+  if (::GetProcessGroupAffinity(::GetCurrentProcess(), &group_count, nullptr) == 0 &&
+      ::GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+      group_count == 1) {
+    if (::GetProcessGroupAffinity(::GetCurrentProcess(), &group_count, &proc_group) != 0 &&
+        ::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) != 0 &&
+        proc_mask != 0) {
+      filter_by_affinity = true;
+    }
+  }
+
+  bool saw_any = false;
+  BYTE min_eff = 0;
+  BYTE max_eff = 0;
+  int max_eff_count = 0;
+
+  ULONG offset = 0;
+  while (offset + sizeof(DWORD) + sizeof(CPU_SET_INFORMATION_TYPE) <= returned) {
+    const SYSTEM_CPU_SET_INFORMATION* info =
+        reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf + offset);
+    if (info->Size == 0 || info->Size > returned - offset) {
+      break;
+    }
+    if (info->Type == CpuSetInformation &&
+        info->Size >= sizeof(SYSTEM_CPU_SET_INFORMATION)) {
+      bool allowed = true;
+      if (filter_by_affinity) {
+        if (info->CpuSet.Group != proc_group ||
+            info->CpuSet.LogicalProcessorIndex >= (sizeof(DWORD_PTR) * 8) ||
+            (proc_mask & (static_cast<DWORD_PTR>(1) << info->CpuSet.LogicalProcessorIndex)) == 0) {
+          allowed = false;
+        }
+      }
+      if (allowed) {
+        BYTE eff = info->CpuSet.EfficiencyClass;
+        if (!saw_any) {
+          saw_any = true;
+          min_eff = eff;
+          max_eff = eff;
+          max_eff_count = 1;
+        } else {
+          if (eff < min_eff) {
+            min_eff = eff;
+          }
+          if (eff > max_eff) {
+            max_eff = eff;
+            max_eff_count = 1;
+          } else if (eff == max_eff) {
+            max_eff_count++;
+          }
+        }
+      }
+    }
+    offset += info->Size;
+  }
+
+  os::free(buf);
+
+  if (!saw_any || min_eff == max_eff || max_eff_count <= 0) {
+    return active;
+  }
+
+  int result = MIN2(MAX2(max_eff_count, 1), active);
+  log_debug(os)("performance_core_count: hybrid CPU detected (%d P-core logical CPUs / %d active; "
+                "efficiency class max=%u min=%u)",
+                result, active, (unsigned)max_eff, (unsigned)min_eff);
+  return result;
+#else
+  return active;
+#endif
 }
 
 uint os::processor_id() {
@@ -1244,6 +1380,9 @@ void os::javaTimeSystemUTC(jlong &seconds, jlong &nanos) {
 jlong os::javaTimeNanos() {
     LARGE_INTEGER current_count;
     QueryPerformanceCounter(&current_count);
+    if (performance_frequency == 10000000) {
+      return current_count.QuadPart * 100;
+    }
     double current = current_count.QuadPart;
     jlong time = (jlong)(current * nanos_per_count);
     return time;
@@ -4496,9 +4635,57 @@ jint os::init_2(void) {
   // initialize thread priority policy
   prio_init();
 
+  if (ForceTimeHighResolution && !_high_res_timer_active) {
+    if (timeBeginPeriod(1L) == TIMERR_NOERROR) {
+      _high_res_timer_active = true;
+    }
+  }
+
+  // Probe Windows 10 1803+ high-resolution waitable timer support once at VM
+  // startup. Falls back cleanly to WaitForSingleObject + HighResolutionInterval
+  // on older Windows versions (Windows 10 < 1803 / Server 2016).
+  HANDLE hr_timer_probe = ::CreateWaitableTimerExW(nullptr, nullptr,
+                                                   CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                   TIMER_ALL_ACCESS);
+  if (hr_timer_probe != nullptr) {
+    ::CloseHandle(hr_timer_probe);
+    _has_high_res_waitable_timer = true;
+  }
+  log_info(os)("Windows high-resolution waitable timer (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) is%s available.",
+               _has_high_res_waitable_timer ? "" : " not");
+
+  // Disable Windows 11 EcoQoS process power throttling so JVM threads are not
+  // opportunistically parked on E-cores or frequency-throttled.
+  if (DisableWindowsEcoQoS) {
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+    HMODULE kernel32 = ::GetModuleHandle(TEXT("kernel32.dll"));
+    SetProcessInformationFnPtr set_process_info = (kernel32 != nullptr)
+      ? reinterpret_cast<SetProcessInformationFnPtr>(::GetProcAddress(kernel32, "SetProcessInformation"))
+      : nullptr;
+    if (set_process_info != nullptr) {
+      PROCESS_POWER_THROTTLING_STATE power_throttling = {};
+      power_throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+      power_throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+      power_throttling.StateMask = 0;
+      if (set_process_info(::GetCurrentProcess(), ProcessPowerThrottling,
+                           &power_throttling, static_cast<DWORD>(sizeof(power_throttling)))) {
+        log_info(os)("Disabled Windows EcoQoS process power throttling (PROCESS_POWER_THROTTLING_EXECUTION_SPEED=0).");
+      } else {
+        DWORD err = ::GetLastError();
+        log_info(os)("SetProcessInformation(ProcessPowerThrottling) failed (error=%lu); continuing with default QoS.", err);
+      }
+    } else {
+      log_info(os)("SetProcessInformation API is not available; cannot disable Windows EcoQoS.");
+    }
+#else
+    log_info(os)("PROCESS_POWER_THROTTLING_CURRENT_VERSION not available in build SDK; skipping EcoQoS disable.");
+#endif
+  }
+
+  const bool numa_requested = UseNUMA;
   UseNUMA = false; // We don't fully support this yet
 
-  if (UseNUMAInterleaving || (UseNUMA && FLAG_IS_DEFAULT(UseNUMAInterleaving))) {
+  if (UseNUMAInterleaving || (numa_requested && FLAG_IS_DEFAULT(UseNUMAInterleaving))) {
     if (!numa_interleaving_init()) {
       FLAG_SET_ERGO(UseNUMAInterleaving, false);
     } else if (!UseNUMAInterleaving) {
@@ -5391,36 +5578,24 @@ bool os::pd_unmap_memory(char* addr, size_t bytes) {
   return true;
 }
 
-class HighResolutionInterval : public CHeapObj<mtThread> {
-  // The default timer resolution seems to be 10 milliseconds.
-  // (Where is this written down?)
-  // If someone wants to sleep for only a fraction of the default,
-  // then we set the timer resolution down to 1 millisecond for
-  // the duration of their interval.
-  // We carefully set the resolution back, since otherwise we
-  // seem to incur an overhead (3%?) that we don't need.
-  // CONSIDER: if ms is small, say 3, then we should run with a high resolution time.
-  // Buf if ms is large, say 500, or 503, we should avoid the call to timeBeginPeriod().
-  // Alternatively, we could compute the relative error (503/500 = .6%) and only use
-  // timeBeginPeriod() if the relative error exceeded some threshold.
-  // timeBeginPeriod() has been linked to problems with clock drift on win32 systems and
-  // to decreased efficiency related to increased timer "tick" rates.  We want to minimize
-  // (a) calls to timeBeginPeriod() and timeEndPeriod() and (b) time spent with high
-  // resolution timers running.
+class HighResolutionInterval : public StackObj {
  private:
-  jlong resolution;
+  bool _enabled;
  public:
-  HighResolutionInterval(jlong ms) {
-    resolution = ms % 10L;
-    if (resolution != 0) {
-      MMRESULT result = timeBeginPeriod(1L);
+  explicit HighResolutionInterval(jlong ms) : _enabled(false) {
+    // Enable 1ms timer resolution for short intervals (<= 100ms, including
+    // multiples of 10ms such as 10ms/20ms/50ms game tick sleeps) unless the
+    // process-wide high-resolution timer is already active.
+    if (!_high_res_timer_active && ms > 0 && ms <= 100) {
+      if (timeBeginPeriod(1L) == TIMERR_NOERROR) {
+        _enabled = true;
+      }
     }
   }
   ~HighResolutionInterval() {
-    if (resolution != 0) {
-      MMRESULT result = timeEndPeriod(1L);
+    if (_enabled) {
+      timeEndPeriod(1L);
     }
-    resolution = 0L;
   }
 };
 
@@ -5547,17 +5722,13 @@ int PlatformEvent::park(jlong Millis) {
     if (Millis > MAXTIMEOUT) {
       prd = MAXTIMEOUT;
     }
-    HighResolutionInterval *phri = nullptr;
-    if (!ForceTimeHighResolution) {
-      phri = new HighResolutionInterval(prd);
-    }
+    HighResolutionInterval hri(prd);
     rv = ::WaitForSingleObject(_ParkHandle, prd);
     assert(rv != WAIT_FAILED,   "WaitForSingleObject failed with error code: %lu", GetLastError());
     assert(rv == WAIT_OBJECT_0 || rv == WAIT_TIMEOUT, "WaitForSingleObject failed with return value: %lu", rv);
     if (rv == WAIT_TIMEOUT) {
       Millis -= prd;
     }
-    delete phri; // if it is null, harmless
   }
   v = _Event;
   _Event = 0;
@@ -5594,12 +5765,8 @@ void PlatformEvent::park() {
     // The following code is only here to maintain the
     // characteristics/performance from when an ObjectMonitor
     // "responsible" thread used to issue timed parks.
-    HighResolutionInterval *phri = nullptr;
-    if (!ForceTimeHighResolution) {
-      phri = new HighResolutionInterval((jlong)1);
-    }
+    HighResolutionInterval hri((jlong)1);
     DWORD rv = ::WaitForSingleObject(_ParkHandle, INFINITE);
-    delete phri; // if it is null, harmless
     assert(rv != WAIT_FAILED,   "WaitForSingleObject failed with error code: %lu", GetLastError());
     assert(rv == WAIT_OBJECT_0, "WaitForSingleObject failed with return value: %lu", rv);
   }
@@ -5638,57 +5805,193 @@ void PlatformEvent::unpark() {
 // JSR166
 // -------------------------------------------------------
 
-// The Windows implementation of Park is very straightforward: Basic
-// operations on Win32 Events turn out to have the right semantics to
-// use them directly.
+// Windows Parker combines a 3-state user-space atomic permit (_counter: 0 idle,
+// 1 permit available, -1 armed/blocked) with an auto-reset Win32 Event and a
+// lazily allocated CREATE_WAITABLE_TIMER_HIGH_RESOLUTION timer:
+//   - Uncontended unpark()/park() complete entirely in user space with zero
+//     Win32 kernel syscalls.
+//   - Relative timed parkNanos() preserves full nanosecond precision (100ns
+//     ticks) with ~0.5ms resolution on Windows 10 1803+ without altering the
+//     global OS timer tick rate.
 
 void Parker::park(bool isAbsolute, jlong time) {
   guarantee(_ParkHandle != nullptr, "invariant");
-  // First, demultiplex/decode time arguments
-  if (time < 0) { // don't wait
+
+  // Fast path: consume an already-available permit in user space with zero
+  // kernel syscalls and zero thread-state transitions. Atomic::xchg provides
+  // the full memory barrier required by JMM happens-before for unpark->park.
+  if (Atomic::load(&_counter) > 0) {
+    Atomic::xchg(&_counter, 0);
     return;
-  } else if (time == 0 && !isAbsolute) {
-    time = INFINITE;
-  } else if (isAbsolute) {
-    time -= os::javaTimeMillis(); // convert to relative time
-    if (time <= 0) {  // already elapsed
-      return;
-    }
-  } else { // relative
-    time /= 1000000;  // Must coarsen from nanos to millis
-    if (time == 0) {  // Wait for the minimal time unit if zero
-      time = 1;
-    }
   }
 
   JavaThread* thread = JavaThread::current();
 
-  // Don't wait if interrupted or already triggered
+  // Avoid state transitions if an interrupt is already pending.
   if (thread->is_interrupted(false)) {
-    ResetEvent(_ParkHandle);
     return;
-  } else {
-    DWORD rv = WaitForSingleObject(_ParkHandle, 0);
-    assert(rv != WAIT_FAILED,   "WaitForSingleObject failed with error code: %lu", GetLastError());
-    assert(rv == WAIT_OBJECT_0 || rv == WAIT_TIMEOUT, "WaitForSingleObject failed with return value: %lu", rv);
-    if (rv == WAIT_OBJECT_0) {
-      ResetEvent(_ParkHandle);
-      return;
-    } else {
-      ThreadBlockInVM tbivm(thread);
-      OSThreadWaitState osts(thread->osthread(), false /* not Object.wait() */);
+  }
 
-      rv = WaitForSingleObject(_ParkHandle, time);
-      assert(rv != WAIT_FAILED,   "WaitForSingleObject failed with error code: %lu", GetLastError());
-      assert(rv == WAIT_OBJECT_0 || rv == WAIT_TIMEOUT, "WaitForSingleObject failed with return value: %lu", rv);
-      ResetEvent(_ParkHandle);
+  // Demultiplex/decode time arguments while preserving full nanosecond
+  // precision for relative waits.
+  if (time < 0 || (isAbsolute && time == 0)) { // don't wait
+    return;
+  }
+
+  const bool is_timed = (time > 0);
+  jlong abs_millis = 0;
+  if (isAbsolute) {
+    abs_millis = time;
+    if (abs_millis - os::javaTimeMillis() <= 0) { // already elapsed
+      return;
     }
   }
+
+  // Enter safepoint-safe blocked state. Once _thread_blocked we must not
+  // access Java interrupt state; any concurrent interrupt calls
+  // parker()->unpark(), updating _counter to 1 (and signaling _ParkHandle
+  // if we have already transitioned _counter to -1).
+  ThreadBlockInVM tbivm(thread);
+
+  // Transition _counter: 0 -> -1 (armed to block).
+  // If a concurrent unpark() set _counter to 1, consume it and return.
+  if (Atomic::cmpxchg(&_counter, 0, -1) != 0) {
+    Atomic::xchg(&_counter, 0);
+    return;
+  }
+
+  OSThreadWaitState osts(thread->osthread(), false /* not Object.wait() */);
+
+  if (!is_timed) {
+    // Unbounded wait: loop while _counter < 0 to absorb any stale auto-reset
+    // SetEvent left over from a prior timed-out race.
+    while (Atomic::load_acquire(&_counter) < 0) {
+      DWORD rv = ::WaitForSingleObject(_ParkHandle, INFINITE);
+      assert(rv != WAIT_FAILED,   "WaitForSingleObject failed with error code: %lu", GetLastError());
+      assert(rv == WAIT_OBJECT_0, "WaitForSingleObject failed with return value: %lu", rv);
+    }
+  } else {
+    // Timed wait: lazily create a per-thread high-resolution waitable timer on
+    // Windows 10 1803+, falling back to WaitForSingleObject +
+    // HighResolutionInterval on older Windows releases.
+    if (_has_high_res_waitable_timer && _TimerHandle == nullptr && !_timer_init_failed) {
+      _TimerHandle = ::CreateWaitableTimerExW(nullptr, nullptr,
+                                              CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                              TIMER_ALL_ACCESS);
+      if (_TimerHandle == nullptr) {
+        _timer_init_failed = true;
+      }
+    }
+
+    const jlong MAX_WAIT_MILLIS = 0x10000000; // ~3.1 days; avoids DWORD and 100ns tick overflow
+    bool use_hr_timer = (_TimerHandle != nullptr);
+
+    if (use_hr_timer) {
+      if (!isAbsolute) {
+        // Relative wait: round up to 100ns ticks without overflowing max_jlong.
+        jlong ticks = time / 100;
+        if (time % 100 != 0) {
+          ticks++;
+        }
+        LARGE_INTEGER dueTime;
+        dueTime.QuadPart = -ticks;
+        if (::SetWaitableTimer(_TimerHandle, &dueTime, 0, nullptr, nullptr, FALSE)) {
+          HANDLE handles[2] = { _ParkHandle, _TimerHandle };
+          DWORD rv = WAIT_FAILED;
+          while (Atomic::load_acquire(&_counter) < 0) {
+            rv = ::WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            assert(rv == WAIT_OBJECT_0 || rv == WAIT_OBJECT_0 + 1, "WaitForMultipleObjects failed");
+            if (rv != WAIT_OBJECT_0) {
+              break;
+            }
+          }
+          if (rv != WAIT_OBJECT_0 + 1) {
+            ::CancelWaitableTimer(_TimerHandle);
+          }
+        } else {
+          use_hr_timer = false;
+        }
+      } else {
+        // Absolute wait (epoch millis): chunk very large deadlines so
+        // chunk_ms * 10000LL can never overflow LONGLONG.
+        while (Atomic::load_acquire(&_counter) < 0) {
+          jlong millis = abs_millis - os::javaTimeMillis();
+          if (millis <= 0) {
+            break;
+          }
+          jlong chunk_ms = (millis > MAX_WAIT_MILLIS) ? MAX_WAIT_MILLIS : millis;
+          LARGE_INTEGER dueTime;
+          dueTime.QuadPart = -(chunk_ms * 10000LL);
+          if (!::SetWaitableTimer(_TimerHandle, &dueTime, 0, nullptr, nullptr, FALSE)) {
+            use_hr_timer = false;
+            break;
+          }
+          HANDLE handles[2] = { _ParkHandle, _TimerHandle };
+          DWORD rv = WAIT_FAILED;
+          while (Atomic::load_acquire(&_counter) < 0) {
+            rv = ::WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            assert(rv == WAIT_OBJECT_0 || rv == WAIT_OBJECT_0 + 1, "WaitForMultipleObjects failed");
+            if (rv != WAIT_OBJECT_0) {
+              break;
+            }
+          }
+          if (rv != WAIT_OBJECT_0 + 1) {
+            ::CancelWaitableTimer(_TimerHandle);
+            break;
+          }
+          // Full remaining wait fit in one chunk: exit immediately rather than
+          // re-checking coarse GetSystemTimeAsFileTime (15.6ms ticks).
+          if (millis <= MAX_WAIT_MILLIS) {
+            break;
+          }
+        }
+      }
+    }
+
+    if (!use_hr_timer && Atomic::load_acquire(&_counter) < 0) {
+      // Fallback path for Windows 10 < 1803 / Server 2016 (or timer failure).
+      jlong millis;
+      if (isAbsolute) {
+        millis = abs_millis - os::javaTimeMillis();
+      } else {
+        millis = time / NANOSECS_PER_MILLISEC;
+        if (millis == 0) {
+          millis = 1;
+        }
+      }
+      while (Atomic::load_acquire(&_counter) < 0 && millis > 0) {
+        DWORD prd = (millis > MAX_WAIT_MILLIS) ? (DWORD)MAX_WAIT_MILLIS : (DWORD)millis;
+        HighResolutionInterval hri(prd);
+        DWORD rv = ::WaitForSingleObject(_ParkHandle, prd);
+        assert(rv != WAIT_FAILED,   "WaitForSingleObject failed with error code: %lu", GetLastError());
+        assert(rv == WAIT_OBJECT_0 || rv == WAIT_TIMEOUT, "WaitForSingleObject failed with return value: %lu", rv);
+        if (rv == WAIT_TIMEOUT) {
+          if (isAbsolute) {
+            if (millis <= MAX_WAIT_MILLIS) {
+              break;
+            }
+            millis = abs_millis - os::javaTimeMillis();
+          } else {
+            millis -= prd;
+          }
+        }
+      }
+    }
+  }
+
+  // Clear _counter to 0 with a full memory barrier before exiting _thread_blocked.
+  Atomic::xchg(&_counter, 0);
 }
 
 void Parker::unpark() {
   guarantee(_ParkHandle != nullptr, "invariant");
-  SetEvent(_ParkHandle);
+  // Transitions for _counter:
+  //    0 => 1 : permit granted in user space (no kernel syscall)
+  //    1 => 1 : idempotent permit (no kernel syscall)
+  //   -1 => 1 : thread is armed/blocked in kernel wait; wake it via SetEvent
+  if (Atomic::xchg(&_counter, 1) < 0) {
+    ::SetEvent(_ParkHandle);
+  }
 }
 
 // Platform Mutex/Monitor implementation
