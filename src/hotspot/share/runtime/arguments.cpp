@@ -550,6 +550,8 @@ static SpecialFlag const special_jvm_flags[] = {
 #if defined(AARCH64)
   { "NearCpool",                    JDK_Version::undefined(), JDK_Version::jdk(25), JDK_Version::undefined() },
 #endif
+  { "G1UpdateBufferSize",           JDK_Version::undefined(), JDK_Version::jdk(25), JDK_Version::undefined() },
+  { "DeferInitialCardMark",         JDK_Version::undefined(), JDK_Version::jdk(25), JDK_Version::undefined() },
 
 #ifdef ASSERT
   { "DummyObsoleteTestFlag",        JDK_Version::undefined(), JDK_Version::jdk(18), JDK_Version::undefined() },
