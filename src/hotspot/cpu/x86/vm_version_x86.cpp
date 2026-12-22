@@ -3341,6 +3341,12 @@ bool VM_Version::is_intrinsic_supported(vmIntrinsicID id) {
       return false;
     }
     break;
+  case vmIntrinsics::_cipherFeedback_encryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_decryptAESCrypt:
+    if (!UseAESIntrinsics || !supports_sse4_1()) {
+      return false;
+    }
+    break;
   default:
     break;
   }

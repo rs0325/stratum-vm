@@ -227,6 +227,7 @@ const TypeFunc* OptoRuntime::_array_sort_Type                     = nullptr;
 const TypeFunc* OptoRuntime::_array_partition_Type                = nullptr;
 const TypeFunc* OptoRuntime::_aescrypt_block_Type                 = nullptr;
 const TypeFunc* OptoRuntime::_cipherBlockChaining_aescrypt_Type   = nullptr;
+const TypeFunc* OptoRuntime::_cipherFeedback_aescrypt_Type        = nullptr;
 const TypeFunc* OptoRuntime::_electronicCodeBook_aescrypt_Type    = nullptr;
 const TypeFunc* OptoRuntime::_counterMode_aescrypt_Type           = nullptr;
 const TypeFunc* OptoRuntime::_galoisCounterMode_aescrypt_Type     = nullptr;
@@ -1092,6 +1093,27 @@ static const TypeFunc* make_cipherBlockChaining_aescrypt_Type() {
   fields[argp++] = TypePtr::NOTNULL;    // dest
   fields[argp++] = TypePtr::NOTNULL;    // k array
   fields[argp++] = TypePtr::NOTNULL;    // r array
+  fields[argp++] = TypeInt::INT;        // src len
+  assert(argp == TypeFunc::Parms+argcnt, "correct decoding");
+  const TypeTuple* domain = TypeTuple::make(TypeFunc::Parms+argcnt, fields);
+
+  // returning cipher len (int)
+  fields = TypeTuple::fields(1);
+  fields[TypeFunc::Parms+0] = TypeInt::INT;
+  const TypeTuple* range = TypeTuple::make(TypeFunc::Parms+1, fields);
+  return TypeFunc::make(domain, range);
+}
+
+static const TypeFunc* make_cipherFeedback_aescrypt_Type() {
+  // create input type (domain)
+  int num_args = 5;
+  int argcnt = num_args;
+  const Type** fields = TypeTuple::fields(argcnt);
+  int argp = TypeFunc::Parms;
+  fields[argp++] = TypePtr::NOTNULL;    // src
+  fields[argp++] = TypePtr::NOTNULL;    // dest
+  fields[argp++] = TypePtr::NOTNULL;    // k array
+  fields[argp++] = TypePtr::NOTNULL;    // register array
   fields[argp++] = TypeInt::INT;        // src len
   assert(argp == TypeFunc::Parms+argcnt, "correct decoding");
   const TypeTuple* domain = TypeTuple::make(TypeFunc::Parms+argcnt, fields);
@@ -2250,6 +2272,7 @@ void OptoRuntime::initialize_types() {
   _array_partition_Type               = make_array_partition_Type();
   _aescrypt_block_Type                = make_aescrypt_block_Type();
   _cipherBlockChaining_aescrypt_Type  = make_cipherBlockChaining_aescrypt_Type();
+  _cipherFeedback_aescrypt_Type       = make_cipherFeedback_aescrypt_Type();
   _electronicCodeBook_aescrypt_Type   = make_electronicCodeBook_aescrypt_Type();
   _counterMode_aescrypt_Type          = make_counterMode_aescrypt_Type();
   _galoisCounterMode_aescrypt_Type    = make_galoisCounterMode_aescrypt_Type();
