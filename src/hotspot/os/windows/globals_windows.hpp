@@ -43,7 +43,11 @@ product(bool, EnableAllLargePageSizesForWindows, false,                   \
         "Windows Server")                                                 \
                                                                           \
 product(bool, UseOSErrorReporting, false,                                 \
-        "Let VM fatal error propagate to the OS (ie. WER on Windows)")
+        "Let VM fatal error propagate to the OS (ie. WER on Windows)")    \
+                                                                          \
+product(bool, DisableWindowsEcoQoS, true,                                 \
+        "Disable Windows 11 EcoQoS process power throttling to keep "     \
+        "JVM threads off E-cores")
 
 // end of RUNTIME_OS_FLAGS
 

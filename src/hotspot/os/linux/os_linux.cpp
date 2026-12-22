@@ -3999,9 +3999,11 @@ static bool validate_thps_configured() {
   }
 
   if (!HugePages::supports_thp()) {
-    log_warning(pagesize)("Anonymous transparent huge pages are not enabled in the OS. "
-        "Set /sys/kernel/mm/transparent_hugepage/enabled to 'madvise' to enable them.");
-    log_warning(pagesize)("UseTransparentHugePages disabled, transparent huge pages are not supported by the operating system.");
+    if (FLAG_IS_CMDLINE(UseTransparentHugePages)) {
+      log_warning(pagesize)("Anonymous transparent huge pages are not enabled in the OS. "
+          "Set /sys/kernel/mm/transparent_hugepage/enabled to 'madvise' to enable them.");
+      log_warning(pagesize)("UseTransparentHugePages disabled, transparent huge pages are not supported by the operating system.");
+    }
     return false;
   }
 
@@ -4942,6 +4944,140 @@ static int get_active_processor_count() {
   return cpu_count;
 }
 
+// On Intel hybrid CPUs running Linux 5.18+, the kernel exposes the P-core
+// logical CPU list at /sys/devices/cpu_core/cpus (e.g., "0-15" or "0-7,16-23").
+// Keep this function, with its CPU_xx macros, *outside* the os namespace
+// (see JDK-8289477).
+static int get_performance_core_count(int active) {
+  FILE* fp = os::fopen("/sys/devices/cpu_core/cpus", "r");
+  if (fp == nullptr) {
+    return active;
+  }
+
+  char buf[1024];
+  char* line = fgets(buf, sizeof(buf), fp);
+  fclose(fp);
+  if (line == nullptr) {
+    return active;
+  }
+
+  int configured_cpus = os::processor_count();
+  if (configured_cpus <= 0) {
+    return active;
+  }
+
+  cpu_set_t cpus;
+  cpu_set_t* cpus_p = &cpus;
+  size_t cpus_size = sizeof(cpu_set_t);
+  bool has_affinity = false;
+
+#ifdef CPU_ALLOC
+  if (configured_cpus >= CPU_SETSIZE || UseCpuAllocPath) {
+    cpus_p = CPU_ALLOC(configured_cpus);
+    if (cpus_p != nullptr) {
+      cpus_size = CPU_ALLOC_SIZE(configured_cpus);
+      CPU_ZERO_S(cpus_size, cpus_p);
+    }
+  }
+#endif
+
+  if (cpus_p != nullptr && sched_getaffinity(0, cpus_size, cpus_p) == 0) {
+    has_affinity = true;
+  }
+
+  int p_count = 0;
+  bool parsed_any = false;
+  bool parse_ok = true;
+  const char* p = line;
+
+  while (*p != '\0') {
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    if (*p == '\0' || *p == '\n' || *p == '\r') {
+      break;
+    }
+
+    char* end = nullptr;
+    errno = 0;
+    long start = strtol(p, &end, 10);
+    if (end == p || errno != 0 || start < 0 || start >= configured_cpus) {
+      parse_ok = false;
+      break;
+    }
+    p = end;
+
+    long finish = start;
+    if (*p == '-') {
+      p++;
+      errno = 0;
+      finish = strtol(p, &end, 10);
+      if (end == p || errno != 0 || finish < start) {
+        parse_ok = false;
+        break;
+      }
+      if (finish >= configured_cpus) {
+        finish = configured_cpus - 1;
+      }
+      p = end;
+    }
+
+    parsed_any = true;
+    for (long cpu = start; cpu <= finish; cpu++) {
+      if (!has_affinity) {
+        p_count++;
+      } else {
+        bool in_set = false;
+#ifdef CPU_ALLOC
+        if (cpus_p != &cpus) {
+          in_set = (CPU_ISSET_S(static_cast<size_t>(cpu), cpus_size, cpus_p) != 0);
+        } else if (cpu < CPU_SETSIZE) {
+          in_set = (CPU_ISSET(static_cast<int>(cpu), cpus_p) != 0);
+        }
+#else
+        if (cpu < CPU_SETSIZE) {
+          in_set = (CPU_ISSET(static_cast<int>(cpu), cpus_p) != 0);
+        }
+#endif
+        if (in_set) {
+          p_count++;
+        }
+      }
+    }
+
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    if (*p == ',') {
+      p++;
+    } else if (*p == '\0' || *p == '\n' || *p == '\r') {
+      break;
+    } else {
+      parse_ok = false;
+      break;
+    }
+  }
+
+#ifdef CPU_ALLOC
+  if (cpus_p != nullptr && cpus_p != &cpus) {
+    CPU_FREE(cpus_p);
+  }
+#endif
+
+  // If parsing failed or none of the process's allowed CPUs are P-cores
+  // (e.g. process pinned exclusively to E-cores), fall back to active count.
+  if (!parse_ok || !parsed_any || p_count <= 0) {
+    return active;
+  }
+
+  int result = MIN2(p_count, active);
+  if (result < active) {
+    log_debug(os)("performance_core_count: hybrid CPU detected via /sys/devices/cpu_core/cpus "
+                  "(%d P-core logical CPUs / %d active)", result, active);
+  }
+  return result;
+}
+
 int os::Linux::active_processor_count() {
   return get_active_processor_count();
 }
@@ -4978,6 +5114,14 @@ int os::active_processor_count() {
   }
 
   return active_cpus;
+}
+
+int os::performance_core_count() {
+  int active = os::active_processor_count();
+  if (ActiveProcessorCount > 0 || active <= 1) {
+    return active;
+  }
+  return get_performance_core_count(active);
 }
 
 static bool should_warn_invalid_processor_id() {

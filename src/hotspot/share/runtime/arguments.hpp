@@ -156,6 +156,7 @@ class Arguments : AllStatic {
   friend class JvmtiExport;
   friend class ArgumentsTest;
   friend class LargeOptionsTest;
+  friend class StratumProfileConfig;
  public:
   // Operation modi
   enum Mode {

@@ -2432,6 +2432,12 @@ bool ObjectMonitor::try_spin(JavaThread* current) {
       if (SafepointMechanism::local_poll_armed(current)) {
         break;
       }
+    }
+
+    // Issue SpinPause() every 4 iterations (rather than once per 256) to avoid
+    // starving the SMT sibling hardware thread (which may be the lock holder)
+    // and reduce memory-order-violation flushes while keeping handoff responsive.
+    if ((ctr & 0x3) == 0) {
       SpinPause();
     }
 

@@ -1290,7 +1290,7 @@ const int ObjectAlignmentInBytes = 8;
           "supports sub-millisecond resolution with fractional values.")    \
           range(0, max_jlongDouble LP64_ONLY(/MICROUNITS))                  \
                                                                             \
-  product(bool, UseSystemMemoryBarrier, false,                              \
+  product(bool, UseSystemMemoryBarrier, true,                               \
           "Try to enable system memory barrier if supported by OS")         \
                                                                             \
   product(intx, NmethodSweepActivity, 4,                                    \
@@ -2020,6 +2020,11 @@ const int ObjectAlignmentInBytes = 8;
   develop(uint, BinarySearchThreshold, 16,                                  \
           "Minimal number of elements in a sorted collection to prefer"     \
           "binary search over simple linear search." )                      \
+                                                                            \
+  product(ccstr, StratumProfile, "off",                                     \
+          "Stratum VM workload optimization profile: "                      \
+          "'off' (default), 'client' (Minecraft Client), "                  \
+          "or 'server' (Minecraft Server)")                                 \
                                                                             \
 
 // end of RUNTIME_FLAGS
