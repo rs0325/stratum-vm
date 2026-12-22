@@ -303,12 +303,18 @@ bool ConnectionGraph::compute_escape() {
     Node* n = ptn->ideal_node();
     if (n->is_Allocate()) {
       n->as_Allocate()->_is_non_escaping = noescape;
+      if (!noescape || !ptn->scalar_replaceable()) {
+        n->as_Allocate()->_is_scalar_replaceable = false;
+      }
     }
     if (noescape && ptn->scalar_replaceable()) {
       adjust_scalar_replaceable_state(ptn, reducible_merges);
       if (ptn->scalar_replaceable()) {
         jobj_worklist.push(ptn);
       } else {
+        if (n->is_Allocate()) {
+          n->as_Allocate()->_is_scalar_replaceable = false;
+        }
         found_nsr_alloc = true;
       }
     }
@@ -332,6 +338,8 @@ bool ConnectionGraph::compute_escape() {
     JavaObjectNode* jobj = jobj_worklist.at(next);
     if (jobj->scalar_replaceable()) {
       alloc_worklist.append(jobj->ideal_node());
+    } else if (jobj->ideal_node()->is_Allocate()) {
+      jobj->ideal_node()->as_Allocate()->_is_scalar_replaceable = false;
     }
   }
 
@@ -510,7 +518,7 @@ bool ConnectionGraph::has_been_reduced(PhiNode* n, SafePointNode* sfpt) const {
     if (sfpt_in->is_SafePointScalarMerge()) {
       SafePointScalarMergeNode* smerge = sfpt_in->as_SafePointScalarMerge();
       Node* nsr_ptr = sfpt->in(smerge->merge_pointer_idx(jvms));
-      if (nsr_ptr == n) {
+      if (nsr_ptr != nullptr && (nsr_ptr == n || nsr_ptr->uncast() == n)) {
         return true;
       }
     }
@@ -1397,8 +1405,10 @@ void ConnectionGraph::verify_ram_nodes(Compile* C, Node* root) {
         if (sfpt->is_SafePoint()) {
           int merge_idx = merge->merge_pointer_idx(sfpt->as_SafePoint()->jvms());
 
-          if (sfpt->in(merge_idx) != nullptr && sfpt->in(merge_idx)->is_SafePointScalarMerge()) {
-            assert(false, "SafePointScalarMerge nodes can't be nested.");
+          if (sfpt->in(merge_idx) != nullptr &&
+              (sfpt->in(merge_idx)->is_SafePointScalarMerge() ||
+               sfpt->in(merge_idx)->is_SafePointScalarObject())) {
+            assert(false, "SafePointScalarMerge merge pointer cannot be a scalarized object or merge.");
             C->record_failure(C2Compiler::retry_no_reduce_allocation_merges());
           }
         } else {
@@ -1576,7 +1586,8 @@ void ConnectionGraph::add_node_to_connection_graph(Node *n, Unique_Node_List *de
       add_local_var_and_edge(n, PointsToNode::NoEscape, n->in(1), delayed_worklist);
       break;
     }
-    case Op_CMoveP: {
+    case Op_CMoveP:
+    case Op_CMoveN: {
       add_local_var(n, PointsToNode::NoEscape);
       // Do not add edges during first iteration because some could be
       // not defined yet.
@@ -1750,7 +1761,8 @@ void ConnectionGraph::add_final_edges(Node *n) {
       add_local_var_and_edge(n, PointsToNode::NoEscape, n->in(1), nullptr);
       break;
     }
-    case Op_CMoveP: {
+    case Op_CMoveP:
+    case Op_CMoveN: {
       for (uint i = CMoveNode::IfFalse; i < n->req(); i++) {
         Node* in = n->in(i);
         if (in == nullptr) {
@@ -2017,6 +2029,37 @@ void ConnectionGraph::add_call_node(CallNode* call) {
         }
       }
     }
+    if (scalar_replaceable) {
+      // Defense-in-depth for post-loop EA: if an Allocate/CheckCastPP already
+      // carries another allocation's known instance_id (e.g., cloned by loop
+      // optimizations after 1st EA), do not re-split it.
+      Node* res = call->result_cast();
+      if (res != nullptr && res->is_CheckCastPP()) {
+        const TypeOopPtr* res_t = _igvn->type(res)->isa_oopptr();
+        if (res_t != nullptr && res_t->is_known_instance() &&
+            (uint)res_t->instance_id() != call_idx) {
+          scalar_replaceable = false;
+          call->as_Allocate()->_is_scalar_replaceable = false;
+          NOT_PRODUCT(nsr_reason = "has mismatched known instance_id");
+        } else if (res->as_Type()->type() == TypeInstPtr::NOTNULL &&
+                   (call->is_AllocateArray() ||
+                    _igvn->type(call->in(AllocateNode::KlassNode)) != TypeInstKlassPtr::OBJECT)) {
+          for (DUIterator_Fast imax, i = res->fast_outs(imax); i < imax; i++) {
+            Node* use = res->fast_out(i);
+            if (use->is_CheckCastPP()) {
+              const TypeOopPtr* use_t = _igvn->type(use)->isa_oopptr();
+              if (use_t != nullptr && use_t->is_known_instance() &&
+                  (uint)use_t->instance_id() != call_idx) {
+                scalar_replaceable = false;
+                call->as_Allocate()->_is_scalar_replaceable = false;
+                NOT_PRODUCT(nsr_reason = "has mismatched known instance_id");
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
     add_java_object(call, es);
     PointsToNode* ptn = ptnode_adr(call_idx);
     if (!scalar_replaceable && ptn->scalar_replaceable()) {
@@ -2230,6 +2273,12 @@ void ConnectionGraph::process_call_arguments(CallNode *call) {
                   strcmp(call->as_CallLeaf()->_name, "stringIndexOf") == 0 ||
                   strcmp(call->as_CallLeaf()->_name, "arraysort_stub") == 0 ||
                   strcmp(call->as_CallLeaf()->_name, "array_partition_stub") == 0 ||
+                  strcmp(call->as_CallLeaf()->_name, "jbyte_fill") == 0 ||
+                  strcmp(call->as_CallLeaf()->_name, "arrayof_jbyte_fill") == 0 ||
+                  strcmp(call->as_CallLeaf()->_name, "jshort_fill") == 0 ||
+                  strcmp(call->as_CallLeaf()->_name, "arrayof_jshort_fill") == 0 ||
+                  strcmp(call->as_CallLeaf()->_name, "jint_fill") == 0 ||
+                  strcmp(call->as_CallLeaf()->_name, "arrayof_jint_fill") == 0 ||
                   strcmp(call->as_CallLeaf()->_name, "get_class_id_intrinsic") == 0 ||
                   strcmp(call->as_CallLeaf()->_name, "unsafe_setmemory") == 0)
                  ))) {
@@ -2940,6 +2989,17 @@ void ConnectionGraph::adjust_scalar_replaceable_state(JavaObjectNode* jobj, Uniq
       }
     }
     assert(use->is_Field() || use->is_LocalVar(), "sanity");
+    // 2.75. An object is not scalar replaceable if referenced by a CMoveP/CMoveN
+    // (which may be introduced by PhaseIdealLoop::conditional_move() before
+    // post-loop EA), as split_unique_types and macro elimination do not split
+    // or eliminate CMove users.
+    if (use->is_LocalVar()) {
+      int use_opc = use->ideal_node()->Opcode();
+      if (use_opc == Op_CMoveP || use_opc == Op_CMoveN) {
+        set_not_scalar_replaceable(jobj NOT_PRODUCT(COMMA "is used by CMoveP/CMoveN"));
+        return;
+      }
+    }
     // 3. An object is not scalar replaceable if it is merged with other objects
     // and we can't remove the merge
     for (EdgeIterator j(use); j.has_next(); j.next()) {
@@ -3005,8 +3065,9 @@ void ConnectionGraph::adjust_scalar_replaceable_state(JavaObjectNode* jobj, Uniq
 
     for (DUIterator_Fast imax, i = n->fast_outs(imax); i < imax; i++) {
       Node* u = n->fast_out(i);
-      if (u->is_LoadStore() || (u->is_Mem() && u->as_Mem()->is_mismatched_access())) {
-        set_not_scalar_replaceable(jobj NOT_PRODUCT(COMMA "is used in LoadStore or mismatched access"));
+      if (u->is_LoadStore() || u->is_LoadVector() || u->is_StoreVector() ||
+          (u->is_Mem() && u->as_Mem()->is_mismatched_access())) {
+        set_not_scalar_replaceable(jobj NOT_PRODUCT(COMMA "is used in LoadStore, vector, or mismatched access"));
         return;
       }
     }
@@ -3577,9 +3638,32 @@ bool ConnectionGraph::not_global_escape(Node *n) {
 bool ConnectionGraph::can_eliminate_lock(AbstractLockNode* alock) {
   if (alock->is_balanced() && not_global_escape(alock->obj_node())) {
     if (EliminateNestedLocks) {
+      BoxLockNode* box = alock->box_node()->as_BoxLock();
+      if (box->is_unbalanced() || box->is_nested() || box->is_eliminated()) {
+        return false;
+      }
+      // After loop optimizations (e.g., loop unswitching or peeling), a single
+      // root-pinned BoxLockNode may be shared by cloned Lock/Unlock nodes that
+      // lock distinct objects with different escape states. Because
+      // PhaseMacroExpand::mark_eliminated_box() eliminates all locks sharing a
+      // BoxLock when EliminateNestedLocks is enabled, only mark the BoxLock
+      // Local if every live lock/unlock sharing it locks a non-escaping object.
+      for (uint i = 0; i < box->outcnt(); i++) {
+        Node* u = box->raw_out(i);
+        if (u->is_AbstractLock()) {
+          AbstractLockNode* other = u->as_AbstractLock();
+          if (other->in(0) != nullptr && other->in(0)->is_top()) {
+            continue;
+          }
+          if (other->box_node() == box && !other->is_non_esc_obj() &&
+              !not_global_escape(other->obj_node())) {
+            return false;
+          }
+        }
+      }
       // We can mark whole locking region as Local only when only
       // one object is used for locking.
-      alock->box_node()->as_BoxLock()->set_local();
+      box->set_local();
     }
     return true;
   }
@@ -4070,6 +4154,30 @@ void ConnectionGraph::move_inst_mem(Node* n, GrowableArray<PhiNode *>  &orig_phi
       igvn->hash_insert(use);
       record_for_optimizer(use);
       --i;
+    } else if (use->is_CallLeaf() && use->in(TypeFunc::Memory) == n) {
+      // Narrow-memory leaf calls (e.g., OptimizeFill array fill stubs)
+      // consume their exact general slice directly without MergeMem.
+      const TypePtr* call_tp = use->as_CallLeaf()->adr_type();
+      if (call_tp != nullptr && call_tp != TypePtr::BOTTOM) {
+        int call_alias_idx = C->get_alias_index(call_tp);
+        if (call_alias_idx == alias_idx || alias_idx == general_idx) {
+          continue; // Nothing to do
+        }
+        if (call_alias_idx == general_idx) {
+          // Move to general memory slice.
+          DEBUG_ONLY(uint orig_uniq = C->unique();)
+          Node* m = find_inst_mem(n, general_idx, orig_phis);
+          assert(orig_uniq == C->unique(), "no new nodes");
+          igvn->hash_delete(use);
+          imax -= use->replace_edge(n, m, igvn);
+          igvn->hash_insert(use);
+          record_for_optimizer(use);
+          --i;
+          continue;
+        }
+      }
+      DEBUG_ONLY(use->dump();)
+      assert(false, "unexpected CallLeaf memory user in move_inst_mem");
 #ifdef ASSERT
     } else if (use->is_Mem()) {
       // Memory nodes should have new memory input.

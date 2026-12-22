@@ -534,6 +534,10 @@
   product(bool, DoEscapeAnalysis, true,                                     \
           "Perform escape analysis")                                        \
                                                                             \
+  product(bool, PostLoopEscapeAnalysis, true,                               \
+          "Run a conditional second Escape Analysis pass after loop "       \
+          "optimizations and CCP")                                          \
+                                                                            \
   product(double, EscapeAnalysisTimeout, 20. DEBUG_ONLY(+40.),              \
           "Abort EA when it reaches time limit (in sec)")                   \
           range(0, DBL_MAX)                                                 \
