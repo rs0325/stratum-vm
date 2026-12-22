@@ -361,6 +361,7 @@ protected:
   static int _stepping;
 
   static bool _has_intel_jcc_erratum;
+  static bool _supports_vex_vpclmulqdq;
 
   static address   _cpuinfo_segv_addr;     // address of instruction which causes SEGV
   static address   _cpuinfo_cont_addr;     // address of instruction after the one which causes SEGV
@@ -890,6 +891,10 @@ public:
   static bool supports_vzeroupper()   { return _features.supports_feature(CPU_VZEROUPPER); }
   static bool supports_avx512_vpopcntdq()  { return _features.supports_feature(CPU_AVX512_VPOPCNTDQ); }
   static bool supports_avx512_vpclmulqdq() { return _features.supports_feature(CPU_AVX512_VPCLMULQDQ); }
+  // VEX-256 VPCLMULQDQ support (available on Intel 12th-15th Gen / Core Ultra when AVX-512
+  // is fused off, and on AVX-512 CPUs running with -XX:UseAVX=2). Kept separate from
+  // CPU_AVX512_VPCLMULQDQ so no EVEX/ZMM code paths can fire when UseAVX < 3.
+  static bool supports_vex_vpclmulqdq()    { return _supports_vex_vpclmulqdq; }
   static bool supports_avx512_vaes()  { return _features.supports_feature(CPU_AVX512_VAES); }
   static bool supports_gfni()         { return _features.supports_feature(CPU_GFNI); }
   static bool supports_avx512_vnni()  { return _features.supports_feature(CPU_AVX512_VNNI); }
@@ -918,14 +923,10 @@ public:
   static bool cpu_supports_evex()     { return _cpu_features.supports_feature(CPU_AVX512F); }
 
   static bool supports_avx512_simd_sort() {
-    if (supports_avx512dq()) {
-      // Disable AVX512 version of SIMD Sort on AMD Zen4 Processors.
-      if (is_amd() && cpu_family() == CPU_FAMILY_AMD_19H) {
-        return false;
-      }
-      return true;
-    }
-    return false;
+    // Register-to-register _mm512_maskz_compress_* + _mm512_mask_storeu_* in libsimdsort
+    // eliminates microcoded memory-dest vpcompress on AMD Zen 4 (family 19h), so AVX-512
+    // SIMD sort is enabled across Intel and AMD Zen 4/5 AVX-512 CPUs.
+    return supports_avx512dq();
   }
 
   // Intel features

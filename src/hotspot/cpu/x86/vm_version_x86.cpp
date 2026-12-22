@@ -45,6 +45,7 @@ int VM_Version::_cpu;
 int VM_Version::_model;
 int VM_Version::_stepping;
 bool VM_Version::_has_intel_jcc_erratum;
+bool VM_Version::_supports_vex_vpclmulqdq = false;
 VM_Version::CpuidInfo VM_Version::_cpuid_info = { 0, };
 
 #define DECLARE_CPU_FEATURE_NAME(id, name, bit) name,
@@ -1215,6 +1216,20 @@ void VM_Version::get_processor_features() {
     FLAG_SET_DEFAULT(UseCLMUL, false);
   }
 
+  // Detect VEX-256 VPCLMULQDQ (CPUID.07H:ECX.VPCLMULQDQ[bit 10]) independently of
+  // AVX-512 so Intel 12th-15th Gen / Core Ultra (AVX-512 fused off, UseAVX == 2)
+  // and AVX-512 CPUs running with -XX:UseAVX=2 can use 256-bit YMM VPCLMULQDQ
+  // without exposing CPU_AVX512_VPCLMULQDQ to any EVEX/ZMM paths.
+  _supports_vex_vpclmulqdq =
+    (_cpuid_info.std_max_function >= 7) &&
+    (_cpuid_info.sef_cpuid7_ecx.bits.avx512_vpclmulqdq != 0) &&
+    (UseAVX >= 2) &&
+    supports_avx2() &&
+    supports_sse4_1() &&
+    UseCLMUL &&
+    !is_knights_family() &&
+    os_supports_avx_vectors();
+
   if (UseCLMUL && (UseSSE > 2)) {
     if (FLAG_IS_DEFAULT(UseCRC32Intrinsics)) {
       UseCRC32Intrinsics = true;
@@ -1688,43 +1703,58 @@ void VM_Version::get_processor_features() {
     if (FLAG_IS_DEFAULT(AllocatePrefetchInstr) && supports_3dnow_prefetch()) {
       FLAG_SET_DEFAULT(AllocatePrefetchInstr, 3);
     }
-#ifdef COMPILER2
-    if (UseAVX > 2) {
-      if (FLAG_IS_DEFAULT(ArrayOperationPartialInlineSize) ||
-          (!FLAG_IS_DEFAULT(ArrayOperationPartialInlineSize) &&
-           ArrayOperationPartialInlineSize != 0 &&
-           ArrayOperationPartialInlineSize != 16 &&
-           ArrayOperationPartialInlineSize != 32 &&
-           ArrayOperationPartialInlineSize != 64)) {
-        int inline_size = 0;
-        if (MaxVectorSize >= 64 && AVX3Threshold == 0) {
-          inline_size = 64;
-        } else if (MaxVectorSize >= 32) {
-          inline_size = 32;
-        } else if (MaxVectorSize >= 16) {
-          inline_size = 16;
-        }
-        if(!FLAG_IS_DEFAULT(ArrayOperationPartialInlineSize)) {
-          warning("Setting ArrayOperationPartialInlineSize as %d", inline_size);
-        }
-        ArrayOperationPartialInlineSize = inline_size;
-      }
+  }
 
-      if (ArrayOperationPartialInlineSize > MaxVectorSize) {
-        ArrayOperationPartialInlineSize = MaxVectorSize >= 16 ? MaxVectorSize : 0;
-        if (ArrayOperationPartialInlineSize) {
-          warning("Setting ArrayOperationPartialInlineSize as MaxVectorSize=%zd", MaxVectorSize);
-        } else {
-          warning("Setting ArrayOperationPartialInlineSize as %zd", ArrayOperationPartialInlineSize);
-        }
-      }
-    }
-#endif
+  // Default AVX3Threshold to 0 on CPUs without 512-bit frequency throttling
+  // (Intel serialize-capable CPUs and AMD Zen 4/5 EVEX CPUs) so all AVX-512
+  // string/array intrinsics and ArrayOperationPartialInlineSize consistently
+  // observe VM_Version::avx3_threshold() == 0 unless overridden by the user.
+  if (FLAG_IS_DEFAULT(AVX3Threshold) &&
+      ((is_intel() && is_intel_server_family() && supports_serialize()) ||
+       (is_amd() && supports_evex()))) {
+    FLAG_SET_DEFAULT(AVX3Threshold, 0);
   }
 
 #ifdef COMPILER2
+  if (UseAVX > 2) {
+    if (FLAG_IS_DEFAULT(ArrayOperationPartialInlineSize) ||
+        (!FLAG_IS_DEFAULT(ArrayOperationPartialInlineSize) &&
+         ArrayOperationPartialInlineSize != 0 &&
+         ArrayOperationPartialInlineSize != 16 &&
+         ArrayOperationPartialInlineSize != 32 &&
+         ArrayOperationPartialInlineSize != 64)) {
+      int inline_size = 0;
+      if (MaxVectorSize >= 64 && avx3_threshold() == 0) {
+        inline_size = 64;
+      } else if (MaxVectorSize >= 32) {
+        inline_size = 32;
+      } else if (MaxVectorSize >= 16) {
+        inline_size = 16;
+      }
+      if(!FLAG_IS_DEFAULT(ArrayOperationPartialInlineSize)) {
+        warning("Setting ArrayOperationPartialInlineSize as %d", inline_size);
+      }
+      ArrayOperationPartialInlineSize = inline_size;
+    }
+
+    if (ArrayOperationPartialInlineSize > MaxVectorSize) {
+      ArrayOperationPartialInlineSize = MaxVectorSize >= 16 ? MaxVectorSize : 0;
+      if (ArrayOperationPartialInlineSize) {
+        warning("Setting ArrayOperationPartialInlineSize as MaxVectorSize=%zd", MaxVectorSize);
+      } else {
+        warning("Setting ArrayOperationPartialInlineSize as %zd", ArrayOperationPartialInlineSize);
+      }
+    }
+  }
+#endif
+
+#ifdef COMPILER2
   if (FLAG_IS_DEFAULT(OptimizeFill)) {
-    if (MaxVectorSize < 32 || !VM_Version::supports_avx512vlbw()) {
+    // Enable OptimizeFill on AVX2+ CPUs with 256-bit vectors and fast unaligned
+    // stores (MacroAssembler::generate_fill uses a 64B/iter AVX2 vmovdqu loop
+    // when UseAVX >= 2 && UseUnalignedLoadStores, and AVX-512 masked fill when
+    // avx512vlbw + bmi2 are supported).
+    if (MaxVectorSize < 32 || UseAVX < 2 || !UseUnalignedLoadStores) {
       OptimizeFill = false;
     }
   }
@@ -2137,8 +2167,8 @@ bool VM_Version::is_intel_cascade_lake() {
 // has improved implementation of 64-byte load/stores and so the default
 // threshold is set to 0 for these platforms.
 int VM_Version::avx3_threshold() {
-  return (is_intel_server_family() &&
-          supports_serialize() &&
+  return (((is_intel() && is_intel_server_family() && supports_serialize()) ||
+           (is_amd() && supports_evex())) &&
           FLAG_IS_DEFAULT(AVX3Threshold)) ? 0 : AVX3Threshold;
 }
 

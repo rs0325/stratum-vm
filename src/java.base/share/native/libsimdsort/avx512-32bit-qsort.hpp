@@ -79,7 +79,7 @@ struct zmm_vector<int32_t> {
     }
 
     static opmask_t get_partial_loadmask(uint64_t num_to_read) {
-        return ((0x1ull << num_to_read) - 0x1ull);
+        return static_cast<opmask_t>((0x1ull << num_to_read) - 0x1ull);
     }
     template <int scale>
     static halfreg_t i64gather(__m512i index, void const *base) {
@@ -90,8 +90,15 @@ struct zmm_vector<int32_t> {
         return _mm512_inserti32x8(z1, y2, 1);
     }
     static reg_t loadu(void const *mem) { return _mm512_loadu_si512(mem); }
+    static reg_t maskz_compress(opmask_t mask, reg_t x) {
+        return _mm512_maskz_compress_epi32(mask, x);
+    }
     static void mask_compressstoreu(void *mem, opmask_t mask, reg_t x) {
-        return _mm512_mask_compressstoreu_epi32(mem, mask, x);
+        // Use register compress + masked store instead of memory-destination vpcompressd,
+        // which is microcoded (~140+ cycles) on AMD Zen 4 while remaining fast on Intel.
+        int count = _mm_popcnt_u32((uint32_t)mask);
+        opmask_t store_mask = (opmask_t)((1u << count) - 1u);
+        mask_storeu(mem, store_mask, maskz_compress(mask, x));
     }
     static reg_t mask_loadu(reg_t x, opmask_t mask, void const *mem) {
         return _mm512_mask_loadu_epi32(x, mask, mem);
@@ -167,7 +174,7 @@ struct zmm_vector<float> {
         return _mm512_cmp_ps_mask(x, y, _CMP_GT_OQ);
     }
     static opmask_t get_partial_loadmask(uint64_t num_to_read) {
-        return ((0x1ull << num_to_read) - 0x1ull);
+        return static_cast<opmask_t>((0x1ull << num_to_read) - 0x1ull);
     }
     static int32_t convert_mask_to_int(opmask_t mask) { return mask; }
     template <int type>
@@ -185,8 +192,15 @@ struct zmm_vector<float> {
     }
     static reg_t loadu(void const *mem) { return _mm512_loadu_ps(mem); }
     static reg_t max(reg_t x, reg_t y) { return _mm512_max_ps(x, y); }
+    static reg_t maskz_compress(opmask_t mask, reg_t x) {
+        return _mm512_maskz_compress_ps(mask, x);
+    }
     static void mask_compressstoreu(void *mem, opmask_t mask, reg_t x) {
-        return _mm512_mask_compressstoreu_ps(mem, mask, x);
+        // Use register compress + masked store instead of memory-destination vcompressps,
+        // which is microcoded (~140+ cycles) on AMD Zen 4 while remaining fast on Intel.
+        int count = _mm_popcnt_u32((uint32_t)mask);
+        opmask_t store_mask = (opmask_t)((1u << count) - 1u);
+        mask_storeu(mem, store_mask, maskz_compress(mask, x));
     }
     static reg_t maskz_loadu(opmask_t mask, void const *mem) {
         return _mm512_maskz_loadu_ps(mask, mem);

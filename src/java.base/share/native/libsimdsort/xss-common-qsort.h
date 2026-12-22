@@ -66,8 +66,8 @@ bool is_a_nan(T elem) {
 template <typename T>
 X86_SIMD_SORT_INLINE T get_pivot_scalar(T *arr, const int64_t left, const int64_t right) {
     // median of 8 equally spaced elements
-    int64_t NUM_ELEMENTS = 8;
-    int64_t MID = NUM_ELEMENTS / 2;
+    constexpr int64_t NUM_ELEMENTS = 8;
+    constexpr int64_t MID = NUM_ELEMENTS / 2;
     int64_t size = (right - left) / NUM_ELEMENTS;
     T temp[NUM_ELEMENTS];
     for (int64_t i = 0; i < NUM_ELEMENTS; i++) temp[i] = arr[left + (i * size)];
@@ -106,11 +106,16 @@ X86_SIMD_SORT_INLINE reg_t cmp_merge(reg_t in1, reg_t in2, opmask_t mask) {
 template <typename vtype, typename type_t, typename reg_t>
 int avx512_double_compressstore(type_t *left_addr, type_t *right_addr,
                                 typename vtype::opmask_t k, reg_t reg) {
-    int amount_ge_pivot = _mm_popcnt_u32((int)k);
+    using opmask_t = typename vtype::opmask_t;
+    int amount_ge_pivot = _mm_popcnt_u32((uint32_t)k);
+    int amount_lt_pivot = vtype::numlanes - amount_ge_pivot;
+    opmask_t left_store_mask = (opmask_t)((1u << amount_lt_pivot) - 1u);
+    opmask_t right_store_mask = (opmask_t)((1u << amount_ge_pivot) - 1u);
 
-    vtype::mask_compressstoreu(left_addr, vtype::knot_opmask(k), reg);
-    vtype::mask_compressstoreu(right_addr + vtype::numlanes - amount_ge_pivot,
-                               k, reg);
+    vtype::mask_storeu(left_addr, left_store_mask,
+                       vtype::maskz_compress(vtype::knot_opmask(k), reg));
+    vtype::mask_storeu(right_addr + amount_lt_pivot, right_store_mask,
+                       vtype::maskz_compress(k, reg));
 
     return amount_ge_pivot;
 }
@@ -149,7 +154,7 @@ X86_SIMD_SORT_INLINE arrsize_t partition_avx512(type_t *arr, arrsize_t left,
                                                 bool use_gt) {
     auto comparison_func = use_gt ? comparison_func_gt<vtype> : comparison_func_ge<vtype>;
     /* make array length divisible by vtype::numlanes , shortening the array */
-    for (int32_t i = (right - left) % vtype::numlanes; i > 0; --i) {
+    for (int32_t i = static_cast<int32_t>((right - left) % vtype::numlanes); i > 0; --i) {
         *smallest = std::min(*smallest, arr[left], comparison_func);
         *biggest = std::max(*biggest, arr[left], comparison_func);
         if (!comparison_func(arr[left], pivot)) {
@@ -249,7 +254,7 @@ partition_avx512_unrolled(type_t *arr, arrsize_t left, arrsize_t right,
 
     auto comparison_func = use_gt ? comparison_func_gt<vtype> : comparison_func_ge<vtype>;
     /* make array length divisible by vtype::numlanes, shortening the array */
-    for (int32_t i = ((right - left) % (vtype::numlanes)); i > 0; --i) {
+    for (int32_t i = static_cast<int32_t>((right - left) % (vtype::numlanes)); i > 0; --i) {
         *smallest = std::min(*smallest, arr[left], comparison_func);
         *biggest = std::max(*biggest, arr[left], comparison_func);
         if (!comparison_func(arr[left], pivot)) {
@@ -270,7 +275,7 @@ partition_avx512_unrolled(type_t *arr, arrsize_t left, arrsize_t right,
     /* Calculate and load more registers to make the rest of the array a
      * multiple of num_unroll. These registers will be partitioned at the very
      * end. */
-    int vecsToPartition = ((right - left) / vtype::numlanes) % num_unroll;
+    int vecsToPartition = static_cast<int>(((right - left) / vtype::numlanes) % num_unroll);
     reg_t vec_align[num_unroll];
     for (int i = 0; i < vecsToPartition; i++) {
         vec_align[i] = vtype::loadu(arr + left + i * vtype::numlanes);
@@ -382,7 +387,7 @@ static void qsort_(type_t *arr, arrsize_t left, arrsize_t right,
     /*
      * Resort to std::sort if quicksort isnt making any progress
      */
-    if (max_iters <= 0) {
+    if (max_iters == 0) {
         std::sort(arr + left, arr + right + 1, comparison_func_ge<vtype>);
         return;
     }
@@ -442,8 +447,8 @@ X86_SIMD_SORT_INLINE void simd_dual_pivot_partition(T *arr, int64_t from_index, 
 
     // if all other elements are greater than pivot2 (and pivot1), no need to do further partitioning
     if (upper == start) {
-        pivot_indices[0] = low;
-        pivot_indices[1] = upper;
+        pivot_indices[0] = static_cast<int32_t>(low);
+        pivot_indices[1] = static_cast<int32_t>(upper);
         return;
     }
 
@@ -451,8 +456,8 @@ X86_SIMD_SORT_INLINE void simd_dual_pivot_partition(T *arr, int64_t from_index, 
     int64_t lower = pivot_index1 - 1;
     std::swap(arr[low], arr[lower]);
 
-    pivot_indices[0] = lower;
-    pivot_indices[1] = upper;
+    pivot_indices[0] = static_cast<int32_t>(lower);
+    pivot_indices[1] = static_cast<int32_t>(upper);
 }
 
 template <typename vtype, typename T>
@@ -461,8 +466,6 @@ X86_SIMD_SORT_INLINE void simd_single_pivot_partition(T *arr, int64_t from_index
 
     const int64_t low = from_index;
     const int64_t high = to_index;
-    const int64_t end = high - 1;
-
 
     const int64_t pivot_index1 = vectorized_partition<vtype, T>(arr, low, high, pivot, false); // use_gt = false (use_ge)
     int64_t lower = pivot_index1;
@@ -470,8 +473,8 @@ X86_SIMD_SORT_INLINE void simd_single_pivot_partition(T *arr, int64_t from_index
     const int64_t pivot_index2 = vectorized_partition<vtype, T>(arr, pivot_index1, high, pivot, true); // use_gt = true
     int64_t upper = pivot_index2;
 
-    pivot_indices[0] = lower;
-    pivot_indices[1] = upper;
+    pivot_indices[0] = static_cast<int32_t>(lower);
+    pivot_indices[1] = static_cast<int32_t>(upper);
 }
 
 template <typename vtype, typename T>
@@ -502,9 +505,10 @@ X86_SIMD_SORT_INLINE void simd_fast_sort(T *arr, arrsize_t from_index, arrsize_t
 {
     arrsize_t arrsize = to_index - from_index;
     if (arrsize <= INS_SORT_THRESHOLD) {
-        insertion_sort<T>(arr, from_index, to_index);
+        insertion_sort<T>(arr, static_cast<int32_t>(from_index), static_cast<int32_t>(to_index));
     } else {
-        qsort_<vtype, T>(arr, from_index, to_index - 1, 2 * (arrsize_t)log2(arrsize));
+        qsort_<vtype, T>(arr, from_index, to_index - 1,
+                         2 * static_cast<arrsize_t>(std::log2(static_cast<double>(arrsize))));
     }
 }
 

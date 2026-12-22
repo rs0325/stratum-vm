@@ -3776,10 +3776,14 @@ void MacroAssembler::lookup_interface_method_stub(Register recv_klass,
   //   - if (holder_klass != resolved_klass), go to "scan for resolved"
   //   - if (itable[0] == 0), no such interface
   //   - if (itable[0] == holder_klass), shortcut to "holder found"
+  Label L_scan_holder;
+#ifdef _LP64
+  Label L_holder_found_slot0, L_not_found;
+#endif
   cmpptr(holder_klass, resolved_klass);
   jccb(Assembler::notEqual, L_loop_scan_resolved_entry);
   testptr(temp_itbl_klass, temp_itbl_klass);
-  jccb(Assembler::zero, L_no_such_interface);
+  jccb(Assembler::zero, LP64_ONLY(L_not_found) NOT_LP64(L_no_such_interface));
   cmpptr(holder_klass, temp_itbl_klass);
   jccb(Assembler::equal, L_holder_found);
 
@@ -3792,7 +3796,26 @@ void MacroAssembler::lookup_interface_method_stub(Register recv_klass,
   //     }
   //   } while (tmp != 0);
   //   goto L_no_such_interface // Not found.
-  Label L_scan_holder;
+#ifdef _LP64
+  // 2x unrolled scan loop on x86_64: checks two itable entries per iteration,
+  // exiting on match or null sentinel at slot 0 before touching slot 1.
+  bind(L_scan_holder);
+    movptr(temp_itbl_klass, Address(scan_temp, 0));
+    cmpptr(holder_klass, temp_itbl_klass);
+    jccb(Assembler::equal, L_holder_found_slot0);
+    testptr(temp_itbl_klass, temp_itbl_klass);
+    jccb(Assembler::zero, L_not_found);
+
+    movptr(temp_itbl_klass, Address(scan_temp, scan_step));
+    addptr(scan_temp, 2 * scan_step);
+    cmpptr(holder_klass, temp_itbl_klass);
+    jccb(Assembler::equal, L_holder_found);
+    testptr(temp_itbl_klass, temp_itbl_klass);
+    jccb(Assembler::notZero, L_scan_holder);
+
+  bind(L_not_found);
+  jmpb(L_no_such_interface);
+#else
   bind(L_scan_holder);
     movptr(temp_itbl_klass, Address(scan_temp, 0));
     addptr(scan_temp, scan_step);
@@ -3802,6 +3825,7 @@ void MacroAssembler::lookup_interface_method_stub(Register recv_klass,
     jccb(Assembler::notZero, L_scan_holder);
 
   jmpb(L_no_such_interface);
+#endif
 
   // Loop: Look for resolved_class record in itable
   //   do {
@@ -3838,6 +3862,12 @@ void MacroAssembler::lookup_interface_method_stub(Register recv_klass,
   testptr(temp_reg, temp_reg);
   jccb(Assembler::zero, L_scan_holder);
   jmpb(L_ready);
+
+#ifdef _LP64
+  bind(L_holder_found_slot0);
+  movl(temp_reg, Address(scan_temp, ooffset - ioffset));
+  jmpb(L_ready);
+#endif
 
   bind(L_holder_found);
   movl(temp_reg, Address(scan_temp, ooffset - ioffset - scan_step));
@@ -8463,8 +8493,11 @@ void MacroAssembler::byte_array_inflate(Register src, Register dst, Register len
     testl(len, -16);
     jcc(Assembler::zero, below_threshold);
 
-    testl(len, -1 * AVX3Threshold);
-    jcc(Assembler::zero, avx3_threshold);
+    int avx3threshold = VM_Version::avx3_threshold();
+    if (avx3threshold != 0) {
+      testl(len, -1 * avx3threshold);
+      jcc(Assembler::zero, avx3_threshold);
+    }
 
     // In order to use only one arithmetic operation for the main loop we use
     // this pre-calculation

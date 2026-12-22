@@ -22,21 +22,21 @@
  *
  */
 #include "simdsort-support.hpp"
-#ifdef __SIMDSORT_SUPPORTED_LINUX
+#ifdef __SIMDSORT_SUPPORTED_X86_64
 
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC target("avx512dq", "avx512f")
+#endif
 #include "avx512-32bit-qsort.hpp"
 #include "avx512-64bit-qsort.hpp"
 #include "classfile_constants.h"
 
-
-#define DLL_PUBLIC __attribute__((visibility("default")))
 #define INSERTION_SORT_THRESHOLD_32BIT 16
 #define INSERTION_SORT_THRESHOLD_64BIT 20
 
 extern "C" {
 
-    DLL_PUBLIC void avx512_sort(void *array, int elem_type, int32_t from_index, int32_t to_index) {
+    DLL_PUBLIC void avx512_sort(void *array, int32_t elem_type, int32_t from_index, int32_t to_index) {
         switch(elem_type) {
             case JVM_T_INT:
                 avx512_fast_sort((int32_t*)array, from_index, to_index, INSERTION_SORT_THRESHOLD_32BIT);
@@ -55,7 +55,7 @@ extern "C" {
         }
     }
 
-    DLL_PUBLIC void avx512_partition(void *array, int elem_type, int32_t from_index, int32_t to_index, int32_t *pivot_indices, int32_t index_pivot1, int32_t index_pivot2) {
+    DLL_PUBLIC void avx512_partition(void *array, int32_t elem_type, int32_t from_index, int32_t to_index, int32_t *pivot_indices, int32_t index_pivot1, int32_t index_pivot2) {
         switch(elem_type) {
             case JVM_T_INT:
                 avx512_fast_partition((int32_t*)array, from_index, to_index, pivot_indices, index_pivot1, index_pivot2);

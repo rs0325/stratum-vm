@@ -12809,8 +12809,17 @@ void Assembler::pclmulqdq(XMMRegister dst, XMMRegister src, int mask) {
 
 // Carry-Less Multiplication Quadword
 void Assembler::vpclmulqdq(XMMRegister dst, XMMRegister nds, XMMRegister src, int mask) {
-  assert(VM_Version::supports_avx() && VM_Version::supports_clmul(), "");
-  InstructionAttr attributes(AVX_128bit, /* vex_w */ false, /* legacy_mode */ true, /* no_mask_reg */ true, /* uses_vl */ true);
+  vpclmulqdq(dst, nds, src, mask, AVX_128bit);
+}
+
+void Assembler::vpclmulqdq(XMMRegister dst, XMMRegister nds, XMMRegister src, int mask, int vector_len) {
+  assert(vector_len == AVX_128bit || vector_len == AVX_256bit, "VEX vpclmulqdq supports 128-bit and 256-bit only");
+  assert(vector_len == AVX_128bit ? (VM_Version::supports_avx() && VM_Version::supports_clmul())
+                                  : VM_Version::supports_vex_vpclmulqdq(),
+         "Requires AVX+CLMUL (128-bit) or VEX VPCLMULQDQ (256-bit) support");
+  assert(dst->encoding() < 16 && nds->encoding() < 16 && src->encoding() < 16,
+         "VEX vpclmulqdq requires xmm0..xmm15");
+  InstructionAttr attributes(vector_len, /* vex_w */ false, /* legacy_mode */ true, /* no_mask_reg */ true, /* uses_vl */ true);
   int encode = vex_prefix_and_encode(dst->encoding(), nds->encoding(), src->encoding(), VEX_SIMD_66, VEX_OPCODE_0F_3A, &attributes);
   emit_int24(0x44, (0xC0 | encode), (unsigned char)mask);
 }

@@ -35,11 +35,11 @@
 
 constexpr auto avx2_mask_helper_lut32 = [] {
     std::array<std::array<int32_t, 8>, 256> lut{};
-    for (int64_t i = 0; i <= 0xFF; i++) {
+    for (size_t i = 0; i <= 0xFF; i++) {
         std::array<int32_t, 8> entry{};
         for (int j = 0; j < 8; j++) {
             if (((i >> j) & 1) == 1)
-                entry[j] = 0xFFFFFFFF;
+                entry[j] = static_cast<int32_t>(0xFFFFFFFFu);
             else
                 entry[j] = 0;
         }
@@ -52,7 +52,7 @@ constexpr auto avx2_compressstore_lut32_gen = [] {
     std::array<std::array<std::array<int32_t, 8>, 256>, 2> lutPair{};
     auto &permLut = lutPair[0];
     auto &leftLut = lutPair[1];
-    for (int64_t i = 0; i <= 0xFF; i++) {
+    for (size_t i = 0; i <= 0xFF; i++) {
         std::array<int32_t, 8> indices{};
         std::array<int32_t, 8> leftEntry = {0, 0, 0, 0, 0, 0, 0, 0};
         int right = 7;
@@ -64,7 +64,7 @@ constexpr auto avx2_compressstore_lut32_gen = [] {
                 right--;
             } else {
                 indices[left] = j;
-                leftEntry[left] = 0xFFFFFFFF;
+                leftEntry[left] = static_cast<int32_t>(0xFFFFFFFFu);
                 left++;
             }
         }

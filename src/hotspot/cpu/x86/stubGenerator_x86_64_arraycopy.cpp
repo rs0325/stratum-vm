@@ -532,7 +532,9 @@ address StubGenerator::generate_disjoint_copy_avx3_masked(StubGenStubId stub_id,
 
   int avx3threshold = VM_Version::avx3_threshold();
   bool use64byteVector = (MaxVectorSize > 32) && (avx3threshold == 0);
-  const int large_threshold = 2621440; // 2.5 MB
+  // Only switch to non-temporal evmovntdquq stores above 16 MB so 2.5-8 MB
+  // L3-resident copies (Zen 4 32 MB L3 / modern Intel 24-36 MB L3) stay in L3.
+  const int large_threshold = MAX2(16 * 1024 * 1024, avx3threshold); // 16 MB
   Label L_main_loop, L_main_loop_64bytes, L_tail, L_tail64, L_exit, L_entry;
   Label L_repmovs, L_main_pre_loop, L_main_pre_loop_64bytes, L_pre_main_post_64;
   Label L_copy_large, L_finish;
