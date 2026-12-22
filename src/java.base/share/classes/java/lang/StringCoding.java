@@ -26,12 +26,15 @@
 
 package java.lang;
 
+import jdk.internal.misc.Unsafe;
 import jdk.internal.vm.annotation.IntrinsicCandidate;
 
 /**
  * Utility class for string encoding and decoding.
  */
 class StringCoding {
+
+    private static final Unsafe UNSAFE = Unsafe.getUnsafe();
 
     private StringCoding() { }
 
@@ -51,8 +54,39 @@ class StringCoding {
      * Count the number of non-zero ascii chars in the range.
      */
     public static int countNonZeroAsciiLatin1(byte[] ba, int off, int len) {
+        if (len >= 64 && off >= 0 && off <= ba.length - len) {
+            int pos = countPositives(ba, off, len);
+            if (pos > 0) {
+                int nul = StringLatin1.indexOf(ba, 0, off, off + pos);
+                if (nul >= 0) {
+                    return nul - off;
+                }
+            }
+            if (pos < len) {
+                int limit = off + len;
+                for (int i = off + pos; i < limit; i++) {
+                    if (ba[i] <= 0) {
+                        return i - off;
+                    }
+                }
+            }
+            return len;
+        }
+        int i = off;
         int limit = off + len;
-        for (int i = off; i < limit; i++) {
+        if (len >= 8 && off >= 0 && off <= ba.length - len) {
+            long base = Unsafe.ARRAY_BYTE_BASE_OFFSET;
+            int end8 = limit - 8;
+            while (i <= end8) {
+                long w = UNSAFE.getLongUnaligned(ba, base + i, false);
+                long m = (w | (w - 0x0101_0101_0101_0101L)) & 0x8080_8080_8080_8080L;
+                if (m != 0L) {
+                    return i + (Long.numberOfTrailingZeros(m) >>> 3) - off;
+                }
+                i += 8;
+            }
+        }
+        for (; i < limit; i++) {
             if (ba[i] <= 0) {
                 return i - off;
             }
