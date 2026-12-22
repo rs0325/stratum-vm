@@ -195,6 +195,8 @@ int vmIntrinsics::predicates_needed(vmIntrinsics::ID id) {
   switch (id) {
   case vmIntrinsics::_cipherBlockChaining_encryptAESCrypt:
   case vmIntrinsics::_cipherBlockChaining_decryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_encryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_decryptAESCrypt:
   case vmIntrinsics::_electronicCodeBook_encryptAESCrypt:
   case vmIntrinsics::_electronicCodeBook_decryptAESCrypt:
   case vmIntrinsics::_counterMode_AESCrypt:
@@ -459,6 +461,8 @@ bool vmIntrinsics::disabled_by_jvm_flags(vmIntrinsics::ID id) {
     break;
   case vmIntrinsics::_cipherBlockChaining_encryptAESCrypt:
   case vmIntrinsics::_cipherBlockChaining_decryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_encryptAESCrypt:
+  case vmIntrinsics::_cipherFeedback_decryptAESCrypt:
     if (!UseAESIntrinsics) return true;
     break;
   case vmIntrinsics::_electronicCodeBook_encryptAESCrypt:

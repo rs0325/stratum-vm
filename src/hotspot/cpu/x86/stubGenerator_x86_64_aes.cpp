@@ -222,6 +222,10 @@ void StubGenerator::generate_aes_stubs() {
           StubRoutines::_galoisCounterMode_AESCrypt = generate_avx2_galoisCounterMode_AESCrypt();
       }
     }
+    if (VM_Version::supports_sse4_1()) {
+      StubRoutines::_cipherFeedback_encryptAESCrypt = generate_cipherFeedback_encryptAESCrypt();
+      StubRoutines::_cipherFeedback_decryptAESCrypt = generate_cipherFeedback_decryptAESCrypt();
+    }
   }
 
   if (UseAESCTRIntrinsics) {
@@ -1653,6 +1657,468 @@ __ opc(xmm_result3, src_reg);         \
   __ pop(rax); // return length
 #endif
   __ leave(); // required for proper stackwalking of RuntimeStub frame
+  __ ret(0);
+
+  return start;
+}
+
+// AES/CFB8 (1-byte feedback) encryption using AES-NI.
+//
+// Arguments:
+//
+// Inputs:
+//   c_rarg0   - source byte array address (plain + plainOffset)
+//   c_rarg1   - destination byte array address (cipher + cipherOffset)
+//   c_rarg2   - K (key) expanded encryption round keys int array
+//   c_rarg3   - register 16-byte feedback shift register array address
+//   Linux:
+//     c_rarg4 - input length (bytes)
+//   Windows:
+//     rbp + 6 * wordSize - input length (bytes)
+//
+// Output:
+//   rax       - input length (0 if len <= 0)
+//
+address StubGenerator::generate_cipherFeedback_encryptAESCrypt() {
+  assert(UseAES && VM_Version::supports_sse4_1(), "need AES-NI and SSE4.1 support");
+  __ align(CodeEntryAlignment);
+  StubGenStubId stub_id = StubGenStubId::cipherFeedback_encryptAESCrypt_id;
+  StubCodeMark mark(this, stub_id);
+  address start = __ pc();
+
+  const Register from    = c_rarg0;
+  const Register to      = c_rarg1;
+  const Register key     = c_rarg2;
+  const Register rvec    = c_rarg3;
+#ifdef _WIN64
+  const Address  len_mem(rbp, 6 * wordSize);
+  const Register len_reg = r11; // volatile on Win64
+#else
+  const Register len_reg = c_rarg4;
+#endif
+  const Register pos     = r10; // volatile on Linux and Win64
+  const Register tmp     = rax; // volatile on Linux and Win64; has byte reg al
+  const Register ks_byte = rbx; // callee-saved; preserved around body
+
+  const XMMRegister xmm_ks  = xmm0; // working AES state (and initial shuffle mask holder)
+  const XMMRegister xmm_reg = xmm1; // 16-byte CFB8 feedback shift register
+  // Round keys k0..k10 in xmm2..xmm12; k11..k12 in xmm13..xmm14; k13 in xmm15; k14 at [rsp + 0].
+  const int XMM_KEY_FIRST = 2;
+  const XMMRegister xmm_key0  = as_XMMRegister(XMM_KEY_FIRST + 0);  // xmm2
+  const XMMRegister xmm_key10 = as_XMMRegister(XMM_KEY_FIRST + 10); // xmm12
+  const XMMRegister xmm_key11 = as_XMMRegister(XMM_KEY_FIRST + 11); // xmm13
+  const XMMRegister xmm_key12 = as_XMMRegister(XMM_KEY_FIRST + 12); // xmm14
+  const XMMRegister xmm_key13 = as_XMMRegister(XMM_KEY_FIRST + 13); // xmm15
+
+  const int k14_offset = 0;
+#ifdef _WIN64
+  const int xmm_save_offset = 16;
+  const int frame_size = xmm_save_offset + 10 * 16; // k14 + xmm6..xmm15
+#else
+  const int frame_size = 16;                        // k14
+#endif
+
+  Label L_return_zero, L_exit, L_key_192_256, L_key_256;
+  Label L_loop_128, L_loop_192, L_loop_256;
+
+  __ enter(); // required for proper stackwalking of RuntimeStub frame
+
+#ifdef _WIN64
+  __ movl(len_reg, len_mem);
+#else
+  __ movl(len_reg, len_reg); // clean zero-extension of 32-bit int
+#endif
+  __ testl(len_reg, len_reg);
+  __ jcc(Assembler::lessEqual, L_return_zero);
+
+  __ push(rbx);
+  // Guarantee 16-byte stack alignment for aligned k14 memory operand in aesenclast.
+  __ andq(rsp, -16);
+  __ subptr(rsp, frame_size);
+#ifdef _WIN64
+  for (int i = 6; i <= 15; i++) {
+    __ movdqu(Address(rsp, xmm_save_offset + (i - 6) * 16), as_XMMRegister(i));
+  }
+#endif
+
+  // Load key byte-swap mask into xmm_ks (xmm0) and preload round keys k0..k10.
+  __ movdqu(xmm_ks, ExternalAddress(key_shuffle_mask_addr()), tmp /*rscratch*/);
+  for (int r = 0; r <= 10; r++) {
+    load_key(as_XMMRegister(XMM_KEY_FIRST + r), key, r * 0x10, xmm_ks);
+  }
+  __ movdqu(xmm_reg, Address(rvec, 0));
+
+  // AESCrypt.K length in ints: 44 = AES-128, 52 = AES-192, 60 = AES-256.
+  __ movl(tmp, Address(key, arrayOopDesc::length_offset_in_bytes() - arrayOopDesc::base_offset_in_bytes(T_INT)));
+  __ cmpl(tmp, 44);
+  __ jcc(Assembler::notEqual, L_key_192_256);
+
+  // ---- AES-128 loop ----
+  __ xorptr(pos, pos);
+  __ align(OptoLoopAlignment);
+  __ BIND(L_loop_128);
+  __ movdqa(xmm_ks, xmm_reg);
+  __ psrldq(xmm_reg, 1); // shift register[1..15] -> register[0..14] in parallel with AES
+  __ movzbl(tmp, Address(from, pos, Address::times_1, 0));
+  __ pxor(xmm_ks, xmm_key0);
+  for (int r = 1; r <= 9; r++) {
+    __ aesenc(xmm_ks, as_XMMRegister(XMM_KEY_FIRST + r));
+  }
+  __ aesenclast(xmm_ks, xmm_key10);
+  __ movdl(ks_byte, xmm_ks);
+  __ xorl(tmp, ks_byte);
+  __ movb(Address(to, pos, Address::times_1, 0), tmp);
+  __ pinsrb(xmm_reg, tmp, 15); // insert ciphertext byte into register[15]
+  __ addptr(pos, 1);
+  __ cmpptr(pos, len_reg);
+  __ jcc(Assembler::less, L_loop_128);
+
+  __ BIND(L_exit);
+  __ movdqu(Address(rvec, 0), xmm_reg);
+#ifdef _WIN64
+  for (int i = 6; i <= 15; i++) {
+    __ movdqu(as_XMMRegister(i), Address(rsp, xmm_save_offset + (i - 6) * 16));
+  }
+#endif
+  __ movl(rax, len_reg);
+  __ lea(rsp, Address(rbp, -1 * wordSize));
+  __ pop(rbx);
+  __ leave();
+  __ ret(0);
+
+  __ BIND(L_return_zero);
+  __ xorl(rax, rax);
+  __ leave();
+  __ ret(0);
+
+  // ---- AES-192 / AES-256 ----
+  __ BIND(L_key_192_256);
+  // xmm_ks (xmm0) still holds KEY_SHUFFLE_MASK here.
+  load_key(xmm_key11, key, 11 * 0x10, xmm_ks);
+  load_key(xmm_key12, key, 12 * 0x10, xmm_ks);
+  __ cmpl(tmp, 52);
+  __ jcc(Assembler::notEqual, L_key_256);
+
+  // ---- AES-192 loop ----
+  __ xorptr(pos, pos);
+  __ align(OptoLoopAlignment);
+  __ BIND(L_loop_192);
+  __ movdqa(xmm_ks, xmm_reg);
+  __ psrldq(xmm_reg, 1);
+  __ movzbl(tmp, Address(from, pos, Address::times_1, 0));
+  __ pxor(xmm_ks, xmm_key0);
+  for (int r = 1; r <= 11; r++) {
+    __ aesenc(xmm_ks, as_XMMRegister(XMM_KEY_FIRST + r));
+  }
+  __ aesenclast(xmm_ks, xmm_key12);
+  __ movdl(ks_byte, xmm_ks);
+  __ xorl(tmp, ks_byte);
+  __ movb(Address(to, pos, Address::times_1, 0), tmp);
+  __ pinsrb(xmm_reg, tmp, 15);
+  __ addptr(pos, 1);
+  __ cmpptr(pos, len_reg);
+  __ jcc(Assembler::less, L_loop_192);
+  __ jmp(L_exit);
+
+  // ---- AES-256 loop ----
+  __ BIND(L_key_256);
+  load_key(xmm_key13, key, 13 * 0x10, xmm_ks);
+  load_key(xmm_ks, key, 14 * 0x10, tmp /*rscratch*/);
+  __ movdqu(Address(rsp, k14_offset), xmm_ks);
+  __ xorptr(pos, pos);
+  __ align(OptoLoopAlignment);
+  __ BIND(L_loop_256);
+  __ movdqa(xmm_ks, xmm_reg);
+  __ psrldq(xmm_reg, 1);
+  __ movzbl(tmp, Address(from, pos, Address::times_1, 0));
+  __ pxor(xmm_ks, xmm_key0);
+  for (int r = 1; r <= 13; r++) {
+    __ aesenc(xmm_ks, as_XMMRegister(XMM_KEY_FIRST + r));
+  }
+  __ aesenclast(xmm_ks, Address(rsp, k14_offset));
+  __ movdl(ks_byte, xmm_ks);
+  __ xorl(tmp, ks_byte);
+  __ movb(Address(to, pos, Address::times_1, 0), tmp);
+  __ pinsrb(xmm_reg, tmp, 15);
+  __ addptr(pos, 1);
+  __ cmpptr(pos, len_reg);
+  __ jcc(Assembler::less, L_loop_256);
+  __ jmp(L_exit);
+
+  return start;
+}
+
+// AES/CFB8 (1-byte feedback) 8-way pipelined decryption using AES-NI.
+//
+// In CFB8 decryption, each byte i encrypts the 16-byte sliding window immediately
+// preceding ciphertext byte C[i]. Eight consecutive windows b0..b7 have zero
+// inter-block dependency and are constructed in-register via palignr from the
+// 16-byte feedback register and 8 loaded ciphertext bytes, then encrypted in
+// parallel across xmm0..xmm7 to saturate AES-NI execution ports.
+//
+// Arguments:
+//
+// Inputs:
+//   c_rarg0   - source byte array address (cipher + cipherOffset)
+//   c_rarg1   - destination byte array address (plain + plainOffset)
+//   c_rarg2   - K (key) expanded encryption round keys int array
+//   c_rarg3   - register 16-byte feedback shift register array address
+//   Linux:
+//     c_rarg4 - input length (bytes)
+//   Windows:
+//     rbp + 6 * wordSize - input length (bytes)
+//
+// Output:
+//   rax       - input length (0 if len <= 0)
+//
+address StubGenerator::generate_cipherFeedback_decryptAESCrypt() {
+  assert(UseAES && VM_Version::supports_sse4_1(), "need AES-NI and SSE4.1 support");
+  __ align(CodeEntryAlignment);
+  StubGenStubId stub_id = StubGenStubId::cipherFeedback_decryptAESCrypt_id;
+  StubCodeMark mark(this, stub_id);
+  address start = __ pc();
+
+  const Register from       = c_rarg0;
+  const Register to         = c_rarg1;
+  const Register key        = c_rarg2;
+  const Register rvec       = c_rarg3;
+#ifdef _WIN64
+  const Address  len_mem(rbp, 6 * wordSize);
+  const Register rem        = r11; // volatile on Win64
+#else
+  const Register rem        = c_rarg4;
+#endif
+  const Register pos        = r10; // volatile on Linux and Win64
+  const Register tmp        = rax; // volatile on Linux and Win64; has byte reg al
+  const Register keylen_reg = rbx; // callee-saved; holds 44 (128), 52 (192), or 60 (256)
+
+  // xmm0..xmm7: 8 parallel AES blocks
+  // xmm8: 16-byte CFB8 feedback shift register
+  // xmm9: round 0 key (k0) pinned in register
+  // xmm10, xmm11: ping-pong round key registers (and xmm10 loads C0..C7 before palignr)
+  const XMMRegister xmm_reg  = xmm8;
+  const XMMRegister xmm_key0 = xmm9;
+  const XMMRegister xmm_rk0  = xmm10;
+  const XMMRegister xmm_rk1  = xmm11;
+
+  // Stack frame (16-byte aligned):
+  //   [rsp +  0 .. 223]: pre-swapped round keys k1..k14 (14 * 16 = 224 bytes)
+  //   [rsp + 224 .. 319]: Win64 callee-saved xmm6..xmm11 (6 * 16 = 96 bytes)
+  const int rk_area_size = 14 * 16;
+#ifdef _WIN64
+  const int xmm_save_offset = rk_area_size;
+  const int frame_size = rk_area_size + 6 * 16;
+#else
+  const int frame_size = rk_area_size;
+#endif
+
+  Label L_return_zero, L_keys_ready, L_loop8_check, L_loop8, L_loop8_last;
+  Label L_tail, L_single_loop, L_single_last_128, L_single_last_192, L_single_after_aes, L_exit;
+
+  __ enter(); // required for proper stackwalking of RuntimeStub frame
+
+#ifdef _WIN64
+  __ movl(rem, len_mem);
+#else
+  __ movl(rem, rem); // clean zero-extension of 32-bit int
+#endif
+  __ testl(rem, rem);
+  __ jcc(Assembler::lessEqual, L_return_zero);
+
+  __ push(rbx);
+  // Guarantee 16-byte stack alignment for aligned round key operands.
+  __ andq(rsp, -16);
+  __ subptr(rsp, frame_size);
+#ifdef _WIN64
+  for (int i = 6; i <= 11; i++) {
+    __ movdqu(Address(rsp, xmm_save_offset + (i - 6) * 16), as_XMMRegister(i));
+  }
+#endif
+
+  // Pre-swap round keys once onto 16-byte aligned stack:
+  //   xmm_key0 = k0, [rsp + (r - 1) * 16] = k_r for r = 1..rounds.
+  __ movdqu(xmm0, ExternalAddress(key_shuffle_mask_addr()), tmp /*rscratch*/);
+  load_key(xmm_key0, key, 0x00, xmm0);
+  for (int r = 1; r <= 10; r++) {
+    load_key(xmm1, key, r * 0x10, xmm0);
+    __ movdqu(Address(rsp, (r - 1) * 16), xmm1);
+  }
+  __ movl(keylen_reg, Address(key, arrayOopDesc::length_offset_in_bytes() - arrayOopDesc::base_offset_in_bytes(T_INT)));
+  __ cmpl(keylen_reg, 44);
+  __ jcc(Assembler::equal, L_keys_ready);
+
+  load_key(xmm1, key, 11 * 0x10, xmm0);
+  __ movdqu(Address(rsp, 10 * 16), xmm1);
+  load_key(xmm1, key, 12 * 0x10, xmm0);
+  __ movdqu(Address(rsp, 11 * 16), xmm1);
+  __ cmpl(keylen_reg, 52);
+  __ jcc(Assembler::equal, L_keys_ready);
+
+  load_key(xmm1, key, 13 * 0x10, xmm0);
+  __ movdqu(Address(rsp, 12 * 16), xmm1);
+  load_key(xmm1, key, 14 * 0x10, xmm0);
+  __ movdqu(Address(rsp, 13 * 16), xmm1);
+
+  __ BIND(L_keys_ready);
+  __ movdqu(xmm_reg, Address(rvec, 0));
+  __ xorptr(pos, pos);
+
+  // If 0 < (to - from) < rem (forward-overlapping buffers), fall back to 1-byte loop
+  // so semantics match sequential Java byte-by-byte execution identically.
+  // In-place (to == from), backward overlap (to < from), and disjoint buffers all
+  // execute on the 8-way pipelined fast path.
+  __ movptr(tmp, to);
+  __ subptr(tmp, from);
+  __ jcc(Assembler::zero, L_loop8_check);
+  __ cmpptr(tmp, rem);
+  __ jcc(Assembler::below, L_single_loop);
+
+  __ BIND(L_loop8_check);
+  __ cmpptr(rem, 8);
+  __ jcc(Assembler::less, L_tail);
+
+#define CFB8_DoEight(opc, key_xmm) \
+  __ opc(xmm0, key_xmm);           \
+  __ opc(xmm1, key_xmm);           \
+  __ opc(xmm2, key_xmm);           \
+  __ opc(xmm3, key_xmm);           \
+  __ opc(xmm4, key_xmm);           \
+  __ opc(xmm5, key_xmm);           \
+  __ opc(xmm6, key_xmm);           \
+  __ opc(xmm7, key_xmm);
+
+  __ align(OptoLoopAlignment);
+  __ BIND(L_loop8);
+  // Load 8 ciphertext bytes C[pos..pos+7] into low 64 bits of xmm_rk0.
+  __ movq(xmm_rk0, Address(from, pos, Address::times_1, 0));
+
+  // Build 8 consecutive 16-byte sliding windows b0..b7 and advance xmm_reg by 8 bytes.
+  __ movdqa(xmm0, xmm_reg);
+  __ movdqa(xmm1, xmm_rk0);  __ palignr(xmm1, xmm_reg, 1);
+  __ movdqa(xmm2, xmm_rk0);  __ palignr(xmm2, xmm_reg, 2);
+  __ movdqa(xmm3, xmm_rk0);  __ palignr(xmm3, xmm_reg, 3);
+  __ movdqa(xmm4, xmm_rk0);  __ palignr(xmm4, xmm_reg, 4);
+  __ movdqa(xmm5, xmm_rk0);  __ palignr(xmm5, xmm_reg, 5);
+  __ movdqa(xmm6, xmm_rk0);  __ palignr(xmm6, xmm_reg, 6);
+  __ movdqa(xmm7, xmm_rk0);  __ palignr(xmm7, xmm_reg, 7);
+  __ palignr(xmm_rk0, xmm_reg, 8);
+  __ movdqa(xmm_reg, xmm_rk0);
+
+  // Round 0: AddRoundKey with k0.
+  CFB8_DoEight(pxor, xmm_key0);
+
+  // Rounds 1..9 (shared across AES-128/192/256), double-buffering round keys in xmm_rk0/xmm_rk1.
+  __ movdqa(xmm_rk0, Address(rsp, 0 * 16)); // k1
+  for (int r = 1; r <= 9; r++) {
+    XMMRegister cur_k  = (r & 1) ? xmm_rk0 : xmm_rk1;
+    XMMRegister next_k = (r & 1) ? xmm_rk1 : xmm_rk0;
+    __ movdqa(next_k, Address(rsp, r * 16)); // loads k_{r+1} (k2..k10)
+    CFB8_DoEight(aesenc, cur_k);
+  }
+  // xmm_rk1 now holds k10.
+  __ cmpl(keylen_reg, 44);
+  __ jcc(Assembler::equal, L_loop8_last);
+
+  // AES-192 / AES-256 rounds 10..11.
+  __ movdqa(xmm_rk0, Address(rsp, 10 * 16)); // k11
+  CFB8_DoEight(aesenc, xmm_rk1);             // round 10 with k10
+  __ movdqa(xmm_rk1, Address(rsp, 11 * 16)); // k12
+  CFB8_DoEight(aesenc, xmm_rk0);             // round 11 with k11
+  // xmm_rk1 now holds k12.
+  __ cmpl(keylen_reg, 52);
+  __ jcc(Assembler::equal, L_loop8_last);
+
+  // AES-256 rounds 12..13.
+  __ movdqa(xmm_rk0, Address(rsp, 12 * 16)); // k13
+  CFB8_DoEight(aesenc, xmm_rk1);             // round 12 with k12
+  __ movdqa(xmm_rk1, Address(rsp, 13 * 16)); // k14
+  CFB8_DoEight(aesenc, xmm_rk0);             // round 13 with k13
+  // xmm_rk1 now holds k14.
+
+  __ BIND(L_loop8_last);
+  // Final AES round with k10 (AES-128), k12 (AES-192), or k14 (AES-256) in xmm_rk1.
+  CFB8_DoEight(aesenclast, xmm_rk1);
+
+  // Pack byte 0 of xmm0..xmm7 into bytes 0..7 of xmm0 via 3-level punpcklbw butterfly:
+  //   Level 1: [0,4], [2,6], [1,5], [3,7]
+  //   Level 2: [0,2,4,6], [1,3,5,7]
+  //   Level 3: [0,1,2,3,4,5,6,7]
+  __ punpcklbw(xmm0, xmm4);
+  __ punpcklbw(xmm2, xmm6);
+  __ punpcklbw(xmm1, xmm5);
+  __ punpcklbw(xmm3, xmm7);
+  __ punpcklbw(xmm0, xmm2);
+  __ punpcklbw(xmm1, xmm3);
+  __ punpcklbw(xmm0, xmm1);
+
+  // XOR 8 keystream bytes with C[pos..pos+7] (still untouched in memory) and store P[pos..pos+7].
+  __ movq(xmm1, Address(from, pos, Address::times_1, 0));
+  __ pxor(xmm0, xmm1);
+  __ movq(Address(to, pos, Address::times_1, 0), xmm0);
+
+  __ addptr(pos, 8);
+  __ subptr(rem, 8);
+  __ cmpptr(rem, 8);
+  __ jcc(Assembler::greaterEqual, L_loop8);
+
+#undef CFB8_DoEight
+
+  // ---- Tail / forward-overlap 1-byte loop ----
+  __ BIND(L_tail);
+  __ testptr(rem, rem);
+  __ jcc(Assembler::zero, L_exit);
+
+  __ align(OptoLoopAlignment);
+  __ BIND(L_single_loop);
+  __ movdqa(xmm0, xmm_reg);
+  __ psrldq(xmm_reg, 1);
+  __ pinsrb(xmm_reg, Address(from, pos, Address::times_1, 0), 15);
+  __ pxor(xmm0, xmm_key0);
+  for (int r = 1; r <= 9; r++) {
+    __ aesenc(xmm0, Address(rsp, (r - 1) * 16));
+  }
+  __ cmpl(keylen_reg, 44);
+  __ jcc(Assembler::equal, L_single_last_128);
+  __ aesenc(xmm0, Address(rsp, 9 * 16));
+  __ aesenc(xmm0, Address(rsp, 10 * 16));
+  __ cmpl(keylen_reg, 52);
+  __ jcc(Assembler::equal, L_single_last_192);
+  __ aesenc(xmm0, Address(rsp, 11 * 16));
+  __ aesenc(xmm0, Address(rsp, 12 * 16));
+  __ aesenclast(xmm0, Address(rsp, 13 * 16));
+  __ jmp(L_single_after_aes);
+
+  __ BIND(L_single_last_128);
+  __ aesenclast(xmm0, Address(rsp, 9 * 16));
+  __ jmp(L_single_after_aes);
+
+  __ BIND(L_single_last_192);
+  __ aesenclast(xmm0, Address(rsp, 11 * 16));
+
+  __ BIND(L_single_after_aes);
+  __ movdl(tmp, xmm0);
+  __ xorb(tmp, Address(from, pos, Address::times_1, 0));
+  __ movb(Address(to, pos, Address::times_1, 0), tmp);
+  __ addptr(pos, 1);
+  __ subptr(rem, 1);
+  __ jcc(Assembler::notZero, L_single_loop);
+
+  __ BIND(L_exit);
+  __ movdqu(Address(rvec, 0), xmm_reg);
+#ifdef _WIN64
+  for (int i = 6; i <= 11; i++) {
+    __ movdqu(as_XMMRegister(i), Address(rsp, xmm_save_offset + (i - 6) * 16));
+  }
+#endif
+  __ movl(rax, pos); // pos == original input length
+  __ lea(rsp, Address(rbp, -1 * wordSize));
+  __ pop(rbx);
+  __ leave();
+  __ ret(0);
+
+  __ BIND(L_return_zero);
+  __ xorl(rax, rax);
+  __ leave();
   __ ret(0);
 
   return start;

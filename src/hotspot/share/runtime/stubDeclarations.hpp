@@ -661,6 +661,14 @@
   do_entry(compiler, cipherBlockChaining_decryptAESCrypt,               \
            cipherBlockChaining_decryptAESCrypt,                         \
            cipherBlockChaining_decryptAESCrypt)                         \
+  do_stub(compiler, cipherFeedback_encryptAESCrypt)                     \
+  do_entry(compiler, cipherFeedback_encryptAESCrypt,                    \
+           cipherFeedback_encryptAESCrypt,                              \
+           cipherFeedback_encryptAESCrypt)                              \
+  do_stub(compiler, cipherFeedback_decryptAESCrypt)                     \
+  do_entry(compiler, cipherFeedback_decryptAESCrypt,                    \
+           cipherFeedback_decryptAESCrypt,                              \
+           cipherFeedback_decryptAESCrypt)                              \
   do_stub(compiler, electronicCodeBook_encryptAESCrypt)                 \
   do_entry(compiler, electronicCodeBook_encryptAESCrypt,                \
            electronicCodeBook_encryptAESCrypt,                          \

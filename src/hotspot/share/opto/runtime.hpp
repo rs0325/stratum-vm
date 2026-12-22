@@ -164,6 +164,7 @@ class OptoRuntime : public AllStatic {
   static const TypeFunc* _array_partition_Type;
   static const TypeFunc* _aescrypt_block_Type;
   static const TypeFunc* _cipherBlockChaining_aescrypt_Type;
+  static const TypeFunc* _cipherFeedback_aescrypt_Type;
   static const TypeFunc* _electronicCodeBook_aescrypt_Type;
   static const TypeFunc* _counterMode_aescrypt_Type;
   static const TypeFunc* _galoisCounterMode_aescrypt_Type;
@@ -505,6 +506,12 @@ private:
   static inline const TypeFunc* cipherBlockChaining_aescrypt_Type() {
     assert(_cipherBlockChaining_aescrypt_Type != nullptr, "should be initialized");
     return _cipherBlockChaining_aescrypt_Type;
+  }
+
+  // for cipherFeedback (CFB8) calls of aescrypt encrypt/decrypt, four pointers and a length, returning int
+  static inline const TypeFunc* cipherFeedback_aescrypt_Type() {
+    assert(_cipherFeedback_aescrypt_Type != nullptr, "should be initialized");
+    return _cipherFeedback_aescrypt_Type;
   }
 
   // for electronicCodeBook calls of aescrypt encrypt/decrypt, three pointers and a length, returning int
