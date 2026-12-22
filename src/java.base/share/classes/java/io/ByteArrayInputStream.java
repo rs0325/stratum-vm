@@ -28,6 +28,8 @@ package java.io;
 import java.util.Arrays;
 import java.util.Objects;
 
+import jdk.internal.util.ByteArray;
+
 /**
  * A {@code ByteArrayInputStream} contains
  * an internal buffer that contains bytes that
@@ -313,6 +315,54 @@ public class ByteArrayInputStream extends InputStream {
     @Override
     public synchronized void reset() {
         pos = mark;
+    }
+
+    synchronized short readShortDirect() throws IOException {
+        int p = pos;
+        if (p >= 0 && count - p >= 2) {
+            short v = ByteArray.getShort(buf, p);
+            pos = p + 2;
+            return v;
+        }
+        if (p < 0 && p < count) {
+            throw new ArrayIndexOutOfBoundsException(p);
+        }
+        if (p < count) {
+            pos = count;
+        }
+        throw new EOFException();
+    }
+
+    synchronized int readIntDirect() throws IOException {
+        int p = pos;
+        if (p >= 0 && count - p >= 4) {
+            int v = ByteArray.getInt(buf, p);
+            pos = p + 4;
+            return v;
+        }
+        if (p < 0 && p < count) {
+            throw new ArrayIndexOutOfBoundsException(p);
+        }
+        if (p < count) {
+            pos = count;
+        }
+        throw new EOFException();
+    }
+
+    synchronized long readLongDirect() throws IOException {
+        int p = pos;
+        if (p >= 0 && count - p >= 8) {
+            long v = ByteArray.getLong(buf, p);
+            pos = p + 8;
+            return v;
+        }
+        if (p < 0 && p < count) {
+            throw new ArrayIndexOutOfBoundsException(p);
+        }
+        if (p < count) {
+            pos = count;
+        }
+        throw new EOFException();
     }
 
     /**

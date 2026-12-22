@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.Objects;
 
 import jdk.internal.util.ArraysSupport;
+import jdk.internal.util.ByteArray;
 
 /**
  * This class implements an output stream in which the data is
@@ -300,6 +301,27 @@ public class ByteArrayOutputStream extends OutputStream {
     @Deprecated
     public synchronized String toString(int hibyte) {
         return new String(buf, hibyte, 0, count);
+    }
+
+    synchronized void writeShortDirect(int v) {
+        int c = count;
+        ensureCapacity(c + 2);
+        ByteArray.setUnsignedShort(buf, c, v);
+        count = c + 2;
+    }
+
+    synchronized void writeIntDirect(int v) {
+        int c = count;
+        ensureCapacity(c + 4);
+        ByteArray.setInt(buf, c, v);
+        count = c + 4;
+    }
+
+    synchronized void writeLongDirect(long v) {
+        int c = count;
+        ensureCapacity(c + 8);
+        ByteArray.setLong(buf, c, v);
+        count = c + 8;
     }
 
     /**

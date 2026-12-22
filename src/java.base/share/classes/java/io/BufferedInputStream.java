@@ -30,6 +30,7 @@ import java.util.Objects;
 
 import jdk.internal.misc.Unsafe;
 import jdk.internal.util.ArraysSupport;
+import jdk.internal.util.ByteArray;
 
 /**
  * A {@code BufferedInputStream} adds
@@ -528,6 +529,65 @@ public class BufferedInputStream extends FilterInputStream {
             }
             // Else retry in case a new buf was CASed in fill()
         }
+    }
+
+    private void readFullyDirectSlow(byte[] dst, int len) throws IOException {
+        int n = 0;
+        while (n < len) {
+            int nread = read(dst, n, len - n);
+            if (nread < 0) {
+                throw new EOFException();
+            }
+            n += nread;
+        }
+    }
+
+    short readShortDirect(byte[] fallback) throws IOException {
+        synchronized (this) {
+            byte[] buffer = buf;
+            if (buffer == null) {
+                throw new IOException("Stream closed");
+            }
+            int p = pos;
+            if (count - p >= 2) {
+                pos = p + 2;
+                return ByteArray.getShort(buffer, p);
+            }
+        }
+        readFullyDirectSlow(fallback, 2);
+        return ByteArray.getShort(fallback, 0);
+    }
+
+    int readIntDirect(byte[] fallback) throws IOException {
+        synchronized (this) {
+            byte[] buffer = buf;
+            if (buffer == null) {
+                throw new IOException("Stream closed");
+            }
+            int p = pos;
+            if (count - p >= 4) {
+                pos = p + 4;
+                return ByteArray.getInt(buffer, p);
+            }
+        }
+        readFullyDirectSlow(fallback, 4);
+        return ByteArray.getInt(fallback, 0);
+    }
+
+    long readLongDirect(byte[] fallback) throws IOException {
+        synchronized (this) {
+            byte[] buffer = buf;
+            if (buffer == null) {
+                throw new IOException("Stream closed");
+            }
+            int p = pos;
+            if (count - p >= 8) {
+                pos = p + 8;
+                return ByteArray.getLong(buffer, p);
+            }
+        }
+        readFullyDirectSlow(fallback, 8);
+        return ByteArray.getLong(fallback, 0);
     }
 
     @Override

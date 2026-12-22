@@ -27,6 +27,7 @@ package java.io;
 
 import java.util.Arrays;
 import jdk.internal.misc.VM;
+import jdk.internal.util.ByteArray;
 
 /**
  * The class implements a buffered output stream. By setting up such
@@ -202,5 +203,83 @@ public class BufferedOutputStream extends FilterOutputStream {
     public synchronized void flush() throws IOException {
         flushBuffer();
         out.flush();
+    }
+
+    synchronized void writeShortDirect(int v, byte[] fallback) throws IOException {
+        byte[] b = buf;
+        int c = count;
+        if (b.length - c >= 2 && maxBufSize > 2) {
+            ByteArray.setUnsignedShort(b, c, v);
+            count = c + 2;
+            return;
+        }
+        implWriteShortSlow(v, fallback);
+    }
+
+    private void implWriteShortSlow(int v, byte[] fallback) throws IOException {
+        if (2 >= maxBufSize) {
+            flushBuffer();
+            ByteArray.setUnsignedShort(fallback, 0, v);
+            out.write(fallback, 0, 2);
+            return;
+        }
+        growIfNeeded(2);
+        if (2 > buf.length - count) {
+            flushBuffer();
+        }
+        ByteArray.setUnsignedShort(buf, count, v);
+        count += 2;
+    }
+
+    synchronized void writeIntDirect(int v, byte[] fallback) throws IOException {
+        byte[] b = buf;
+        int c = count;
+        if (b.length - c >= 4 && maxBufSize > 4) {
+            ByteArray.setInt(b, c, v);
+            count = c + 4;
+            return;
+        }
+        implWriteIntSlow(v, fallback);
+    }
+
+    private void implWriteIntSlow(int v, byte[] fallback) throws IOException {
+        if (4 >= maxBufSize) {
+            flushBuffer();
+            ByteArray.setInt(fallback, 0, v);
+            out.write(fallback, 0, 4);
+            return;
+        }
+        growIfNeeded(4);
+        if (4 > buf.length - count) {
+            flushBuffer();
+        }
+        ByteArray.setInt(buf, count, v);
+        count += 4;
+    }
+
+    synchronized void writeLongDirect(long v, byte[] fallback) throws IOException {
+        byte[] b = buf;
+        int c = count;
+        if (b.length - c >= 8 && maxBufSize > 8) {
+            ByteArray.setLong(b, c, v);
+            count = c + 8;
+            return;
+        }
+        implWriteLongSlow(v, fallback);
+    }
+
+    private void implWriteLongSlow(long v, byte[] fallback) throws IOException {
+        if (8 >= maxBufSize) {
+            flushBuffer();
+            ByteArray.setLong(fallback, 0, v);
+            out.write(fallback, 0, 8);
+            return;
+        }
+        growIfNeeded(8);
+        if (8 > buf.length - count) {
+            flushBuffer();
+        }
+        ByteArray.setLong(buf, count, v);
+        count += 8;
     }
 }
