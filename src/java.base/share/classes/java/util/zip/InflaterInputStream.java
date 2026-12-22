@@ -58,6 +58,11 @@ import java.util.Objects;
  * @since 1.1
  */
 public class InflaterInputStream extends FilterInputStream {
+    /*
+     * The default size of the input buffer
+     */
+    static final int DEFAULT_BUF_SIZE = 8192;
+
     /**
      * Decompressor for this stream.
      */
@@ -123,7 +128,7 @@ public class InflaterInputStream extends FilterInputStream {
      * @param inf the decompressor ("inflater")
      */
     public InflaterInputStream(InputStream in, Inflater inf) {
-        this(in, inf, 512);
+        this(in, inf, DEFAULT_BUF_SIZE);
     }
 
     boolean usesDefaultInflater = false;
@@ -261,7 +266,7 @@ public class InflaterInputStream extends FilterInputStream {
         ensureOpen();
         int max = (int)Math.min(n, Integer.MAX_VALUE);
         int total = 0;
-        byte[] b = new byte[Math.min(max, 512)];
+        byte[] b = new byte[Math.min(max, DEFAULT_BUF_SIZE)];
         while (total < max) {
             int len = max - total;
             if (len > b.length) {

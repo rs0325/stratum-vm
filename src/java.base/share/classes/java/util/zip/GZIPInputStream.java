@@ -115,7 +115,7 @@ public class GZIPInputStream extends InflaterInputStream {
      * @throws    IOException if an I/O error has occurred
      */
     public GZIPInputStream(InputStream in) throws IOException {
-        this(in, 512);
+        this(in, DEFAULT_BUF_SIZE);
     }
 
     /**
@@ -201,66 +201,77 @@ public class GZIPInputStream extends InflaterInputStream {
      * when reading the header, this method will throw an IOException.
      */
     private int readHeader(InputStream this_in, boolean failOnEOF) throws IOException {
-        CheckedInputStream in = new CheckedInputStream(this_in, crc);
         crc.reset();
-
-        int magic;
-        if (!failOnEOF) {
-            // read an unsigned short value representing the GZIP magic header.
-            // this is the same as calling readUShort(in), except that here,
-            // when reading the first byte, we don't raise an EOFException
-            // if the stream has already reached EOF.
-
-            // read unsigned byte
-            int b = in.read();
-            if (b == -1) { // EOF
-                crc.reset();
-                return -1; // represents no header bytes available
+        byte[] hdr = tmpbuf;
+        int total = 0;
+        if (this_in.getClass().getModule() != GZIPInputStream.class.getModule()) {
+            // Preserve out-of-range read() validation for custom InputStream subclasses.
+            if (!failOnEOF) {
+                int b = this_in.read();
+                if (b == -1) { // EOF
+                    crc.reset();
+                    return -1; // represents no header bytes available
+                }
+                checkUnexpectedByte(b);
+                hdr[0] = (byte) b;
+            } else {
+                hdr[0] = (byte) readUByte(this_in);
             }
-            checkUnexpectedByte(b);
-            // read the next unsigned byte to form the unsigned
-            // short. we throw the usual EOFException/ZipException
-            // from this point on if there is no more data or
-            // the data doesn't represent a header.
-            magic = (readUByte(in) << 8) | b;
-        } else {
-            magic = readUShort(in);
+            total = 1;
         }
-        // Check header magic
-        if (magic != GZIP_MAGIC) {
-            throw new ZipException("Not in GZIP format");
+        while (total < 10) {
+            int r = this_in.read(hdr, total, 10 - total);
+            if (r == -1) {
+                if (total == 0 && !failOnEOF) {
+                    crc.reset();
+                    return -1; // represents no header bytes available
+                }
+                break;
+            }
+            total += r;
+            // Check header magic as soon as 2 bytes are available
+            if (total >= 2 && (((hdr[0] & 0xff) | ((hdr[1] & 0xff) << 8)) != GZIP_MAGIC)) {
+                throw new ZipException("Not in GZIP format");
+            }
+            // Check compression method as soon as 3 bytes are available
+            if (total >= 3 && (hdr[2] & 0xff) != Deflater.DEFLATED) {
+                throw new ZipException("Unsupported compression method");
+            }
         }
-        // Check compression method
-        if (readUByte(in) != 8) {
-            throw new ZipException("Unsupported compression method");
+        if (total < 10) {
+            throw new EOFException();
         }
         // Read flags
-        int flg = readUByte(in);
-        // Skip MTIME, XFL, and OS fields
-        skipBytes(in, 6);
-        int n = 2 + 2 + 6;
+        int flg = hdr[3] & 0xff;
+        boolean checkCrc = (flg & FHCRC) == FHCRC;
+        if (checkCrc) {
+            crc.update(hdr, 0, 10);
+        }
+        int n = 10;
         // Skip optional extra field
         if ((flg & FEXTRA) == FEXTRA) {
-            int m = readUShort(in);
-            skipBytes(in, m);
+            readFully(this_in, hdr, 0, 2);
+            if (checkCrc) {
+                crc.update(hdr, 0, 2);
+            }
+            int m = (hdr[0] & 0xff) | ((hdr[1] & 0xff) << 8);
+            skipBytes(this_in, m, checkCrc);
             n += m + 2;
         }
         // Skip optional file name
         if ((flg & FNAME) == FNAME) {
-            do {
-                n++;
-            } while (readUByte(in) != 0);
+            n += skipZeroTerminated(this_in, checkCrc);
         }
         // Skip optional file comment
         if ((flg & FCOMMENT) == FCOMMENT) {
-            do {
-                n++;
-            } while (readUByte(in) != 0);
+            n += skipZeroTerminated(this_in, checkCrc);
         }
         // Check optional header CRC
-        if ((flg & FHCRC) == FHCRC) {
+        if (checkCrc) {
             int v = (int)crc.getValue() & 0xffff;
-            if (readUShort(in) != v) {
+            readFully(this_in, hdr, 0, 2);
+            int crc16 = (hdr[0] & 0xff) | ((hdr[1] & 0xff) << 8);
+            if (crc16 != v) {
                 throw new ZipException("Corrupt GZIP header");
             }
             n += 2;
@@ -277,18 +288,48 @@ public class GZIPInputStream extends InflaterInputStream {
     private boolean readTrailer() throws IOException {
         InputStream in = this.in;
         int n = inf.getRemaining();
-        if (n > 0) {
-            in = new SequenceInputStream(
-                        new ByteArrayInputStream(buf, len - n, n),
-                        new FilterInputStream(in) {
-                            public void close() throws IOException {}
-                        });
-        }
-        // Uses left-to-right evaluation order
-        if ((readUInt(in) != crc.getValue()) ||
+        if (n >= 8) {
+            int off = len - n;
+            if (getUInt32(buf, off) != crc.getValue() ||
+                // rfc1952; ISIZE is the input size modulo 2^32
+                getUInt32(buf, off + 4) != (inf.getBytesWritten() & 0xffffffffL)) {
+                throw new ZipException("Corrupt GZIP trailer");
+            }
+            if (n > 8) {
+                in = new SequenceInputStream(
+                            new ByteArrayInputStream(buf, off + 8, n - 8),
+                            new FilterInputStream(in) {
+                                public void close() throws IOException {}
+                            });
+            }
+        } else {
+            byte[] tr = tmpbuf;
+            if (n > 0) {
+                System.arraycopy(buf, len - n, tr, 0, n);
+            }
+            if (n >= 4 && getUInt32(tr, 0) != crc.getValue()) {
+                throw new ZipException("Corrupt GZIP trailer");
+            }
+            int total = n;
+            while (total < 8) {
+                int r = in.read(tr, total, 8 - total);
+                if (r == -1) {
+                    break;
+                }
+                total += r;
+                if (total >= 4 && getUInt32(tr, 0) != crc.getValue()) {
+                    throw new ZipException("Corrupt GZIP trailer");
+                }
+            }
+            if (total < 8) {
+                throw new EOFException();
+            }
             // rfc1952; ISIZE is the input size modulo 2^32
-            (readUInt(in) != (inf.getBytesWritten() & 0xffffffffL)))
-            throw new ZipException("Corrupt GZIP trailer");
+            if (getUInt32(tr, 0) != crc.getValue() ||
+                getUInt32(tr, 4) != (inf.getBytesWritten() & 0xffffffffL)) {
+                throw new ZipException("Corrupt GZIP trailer");
+            }
+        }
 
         // try concatenated case
         int m = 8;                  // this.trailer
@@ -308,19 +349,27 @@ public class GZIPInputStream extends InflaterInputStream {
     }
 
     /*
-     * Reads unsigned integer in Intel byte order.
+     * Reads unsigned 32-bit integer in Intel byte order from a byte array.
      */
-    private long readUInt(InputStream in) throws IOException {
-        long s = readUShort(in);
-        return ((long)readUShort(in) << 16) | s;
+    private static long getUInt32(byte[] b, int off) {
+        return (b[off] & 0xffL)
+             | ((b[off + 1] & 0xffL) << 8)
+             | ((b[off + 2] & 0xffL) << 16)
+             | ((b[off + 3] & 0xffL) << 24);
     }
 
     /*
-     * Reads unsigned short in Intel byte order.
+     * Reads exact number of bytes into b[off..off+len-1], blocking until all bytes are read.
      */
-    private int readUShort(InputStream in) throws IOException {
-        int b = readUByte(in);
-        return (readUByte(in) << 8) | b;
+    private static void readFully(InputStream in, byte[] b, int off, int len) throws IOException {
+        while (len > 0) {
+            int r = in.read(b, off, len);
+            if (r == -1) {
+                throw new EOFException();
+            }
+            off += r;
+            len -= r;
+        }
     }
 
     /*
@@ -346,14 +395,47 @@ public class GZIPInputStream extends InflaterInputStream {
     private byte[] tmpbuf = new byte[128];
 
     /*
+     * Skips a NUL-terminated header field without over-reading past the terminator.
+     */
+    private int skipZeroTerminated(InputStream in, boolean updateCrc) throws IOException {
+        int count = 0;
+        if (!updateCrc) {
+            int b;
+            do {
+                b = readUByte(in);
+                count++;
+            } while (b != 0);
+            return count;
+        }
+        int pos = 0;
+        int b;
+        do {
+            b = readUByte(in);
+            tmpbuf[pos++] = (byte) b;
+            if (pos == tmpbuf.length) {
+                crc.update(tmpbuf, 0, pos);
+                pos = 0;
+            }
+            count++;
+        } while (b != 0);
+        if (pos > 0) {
+            crc.update(tmpbuf, 0, pos);
+        }
+        return count;
+    }
+
+    /*
      * Skips bytes of input data blocking until all bytes are skipped.
      * Does not assume that the input stream is capable of seeking.
      */
-    private void skipBytes(InputStream in, int n) throws IOException {
+    private void skipBytes(InputStream in, int n, boolean updateCrc) throws IOException {
         while (n > 0) {
             int len = in.read(tmpbuf, 0, n < tmpbuf.length ? n : tmpbuf.length);
             if (len == -1) {
                 throw new EOFException();
+            }
+            if (updateCrc) {
+                crc.update(tmpbuf, 0, len);
             }
             n -= len;
         }
