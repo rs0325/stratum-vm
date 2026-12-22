@@ -72,18 +72,20 @@ BENCHMARKS_DIR="$(cd "${BENCHMARKS_DIR}" && pwd)"
 
 IS_WIN_JDK=false
 LAUNCHER_KIND="Linux launcher"
-if [[ -x "${JDK_DIR}/bin/java.exe" && -x "${JDK_DIR}/bin/javac.exe" ]]; then
+if [[ -x "${JDK_DIR}/bin/java.exe" && -x "${JDK_DIR}/bin/javac.exe" && -x "${JDK_DIR}/bin/jar.exe" ]]; then
     IS_WIN_JDK=true
     LAUNCHER_KIND="Windows launcher"
     JAVA="${JDK_DIR}/bin/java.exe"
     JAVAC="${JDK_DIR}/bin/javac.exe"
-elif [[ -x "${JDK_DIR}/bin/java" && -x "${JDK_DIR}/bin/javac" ]]; then
+    JAR="${JDK_DIR}/bin/jar.exe"
+elif [[ -x "${JDK_DIR}/bin/java" && -x "${JDK_DIR}/bin/javac" && -x "${JDK_DIR}/bin/jar" ]]; then
     IS_WIN_JDK=false
     LAUNCHER_KIND="Linux launcher"
     JAVA="${JDK_DIR}/bin/java"
     JAVAC="${JDK_DIR}/bin/javac"
+    JAR="${JDK_DIR}/bin/jar"
 else
-    echo "ERROR: Could not find executable java & javac launchers under '${JDK_DIR}/bin'." >&2
+    echo "ERROR: Could not find executable java, javac, and jar launchers under '${JDK_DIR}/bin'." >&2
     exit 1
 fi
 
@@ -245,10 +247,13 @@ fi
 
 echo ""
 echo "[pgo-train] [${STEP_IDX}/${TOTAL_STEPS}] JEP 514/515 AOTCache training round-trip (standard + COH)..."
+AOT_JAR_FILE="${WORK_DIR}/pgo-train-aot.jar"
 AOT_STD_FILE="${WORK_DIR}/pgo-train-std.aot"
 AOT_COH_FILE="${WORK_DIR}/pgo-train-coh.aot"
+JVM_AOT_JAR="$(to_jvm_path "${AOT_JAR_FILE}")"
 JVM_AOT_STD="$(to_jvm_path "${AOT_STD_FILE}")"
 JVM_AOT_COH="$(to_jvm_path "${AOT_COH_FILE}")"
+"${JAR}" cf "${JVM_AOT_JAR}" -C "${JVM_CLASSES_DIR}" .
 AOT_MAIN_CLASS="StratumBench"
 AOT_MAIN_ARGS=()
 if [[ "${HAS_SMOKE_TEST}" == true ]]; then
@@ -256,14 +261,14 @@ if [[ "${HAS_SMOKE_TEST}" == true ]]; then
     AOT_MAIN_ARGS=("--mode=aot")
 fi
 "${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:StratumProfile=server -XX:AOTCacheOutput="${JVM_AOT_STD}" \
-    -cp "${JVM_CLASSES_DIR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
+    -cp "${JVM_AOT_JAR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
 "${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:StratumProfile=server -XX:AOTCache="${JVM_AOT_STD}" \
-    -cp "${JVM_CLASSES_DIR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
+    -cp "${JVM_AOT_JAR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
 "${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:StratumProfile=server -XX:AOTCacheOutput="${JVM_AOT_COH}" \
-    -cp "${JVM_CLASSES_DIR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
+    -cp "${JVM_AOT_JAR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
 "${JAVA}" -Xms256m -Xmx512m -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:StratumProfile=server -XX:AOTCache="${JVM_AOT_COH}" \
-    -cp "${JVM_CLASSES_DIR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
-rm -f "${AOT_STD_FILE}" "${AOT_COH_FILE}"
+    -cp "${JVM_AOT_JAR}" "${AOT_MAIN_CLASS}" ${AOT_MAIN_ARGS[@]+"${AOT_MAIN_ARGS[@]}"}
+rm -f "${AOT_STD_FILE}" "${AOT_COH_FILE}" "${AOT_JAR_FILE}"
 STEP_IDX=$((STEP_IDX + 1))
 
 if [[ -n "${PAPER_JAR}" ]]; then

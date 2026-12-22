@@ -209,11 +209,13 @@ jobs:
           JDK_DIR="build/${{ matrix.conf_name }}/images/jdk"
           JAVA="${JDK_DIR}/bin/java"
           JAVAC="${JDK_DIR}/bin/javac"
+          JAR="${JDK_DIR}/bin/jar"
           IS_WIN=false
           if [[ "${{ matrix.platform }}" == "windows-x64" ]]; then
             IS_WIN=true
             JAVA="${JAVA}.exe"
             JAVAC="${JAVAC}.exe"
+            JAR="${JAR}.exe"
           fi
 
           SMOKE_DIR="$(mktemp -d)"
@@ -353,21 +355,24 @@ jobs:
           "${JAVA}" -XX:G1UpdateBufferSize=256 -XX:+DeferInitialCardMark -version
 
           echo "=== [9/9] #43 JEP 514/515 AOTCache round-trip (std + COH) ==="
+          SMOKE_JAR="${SMOKE_DIR}/smoke.jar"
+          JVM_SMOKE_JAR="$(to_jvm_path "${SMOKE_JAR}")"
+          "${JAR}" cf "${JVM_SMOKE_JAR}" -C "${JVM_SMOKE_CLASSES}" .
           AOT_STD="$(to_jvm_path "${SMOKE_DIR}/smoke-std.aot")"
           AOT_COH="$(to_jvm_path "${SMOKE_DIR}/smoke-coh.aot")"
           "${JAVA}" -XX:StratumProfile=server -XX:AOTCacheOutput="${AOT_STD}" \
-            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aot
+            -cp "${JVM_SMOKE_JAR}" StratumSmokeTest --mode=aot
           test -s "${SMOKE_DIR}/smoke-std.aot"
           "${JAVA}" -XX:StratumProfile=server -XX:AOTCache="${AOT_STD}" \
-            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aot
+            -cp "${JVM_SMOKE_JAR}" StratumSmokeTest --mode=aot
 
           "${JAVA}" -XX:StratumProfile=server -XX:+UseCompactObjectHeaders -XX:AOTCacheOutput="${AOT_COH}" \
-            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aot
+            -cp "${JVM_SMOKE_JAR}" StratumSmokeTest --mode=aot
           test -s "${SMOKE_DIR}/smoke-coh.aot"
           "${JAVA}" -XX:StratumProfile=server -XX:+UseCompactObjectHeaders -XX:AOTCache="${AOT_COH}" \
-            -cp "${JVM_SMOKE_CLASSES}" StratumSmokeTest --mode=aot
+            -cp "${JVM_SMOKE_JAR}" StratumSmokeTest --mode=aot
 
-          rm -f "${SMOKE_DIR}/smoke-std.aot" "${SMOKE_DIR}/smoke-coh.aot"
+          rm -f "${SMOKE_DIR}/smoke-std.aot" "${SMOKE_DIR}/smoke-coh.aot" "${SMOKE_JAR}"
           echo "=== ALL FULL SMOKE CHECKS PASSED ==="
 
       # ------------------------------------------------------------------------
